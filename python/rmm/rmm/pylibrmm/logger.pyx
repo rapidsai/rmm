@@ -194,6 +194,7 @@ def get_flush_level():
     Examples
     --------
     >>> import rmm
+    >>> rmm.set_flush_level(rmm.level_enum.info) # set flush level to info
     >>> rmm.get_flush_level() # get current flush level
     <level_enum.info: 2>
     """
