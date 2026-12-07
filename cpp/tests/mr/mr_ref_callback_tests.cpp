@@ -11,6 +11,9 @@
 #include <rmm/mr/callback_memory_resource.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/memory_resource>
+#include <cuda/stream>
+
 namespace rmm::test {
 
 struct CallbackMRFixture : public ::testing::Test {
@@ -18,13 +21,11 @@ struct CallbackMRFixture : public ::testing::Test {
   cuda::mr::device_resource_ref upstream{cuda};
 
   rmm::mr::callback_memory_resource mr{
-    [](std::size_t bytes, cuda::stream_ref stream, void* arg) {
-      return static_cast<cuda::mr::device_resource_ref*>(arg)->allocate(
-        stream, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    [](cuda::stream_ref stream, std::size_t bytes, std::size_t alignment, void* arg) {
+      return static_cast<cuda::mr::device_resource_ref*>(arg)->allocate(stream, bytes, alignment);
     },
-    [](void* ptr, std::size_t bytes, cuda::stream_ref stream, void* arg) {
-      static_cast<cuda::mr::device_resource_ref*>(arg)->deallocate(
-        stream, ptr, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    [](cuda::stream_ref stream, void* ptr, std::size_t bytes, std::size_t alignment, void* arg) {
+      static_cast<cuda::mr::device_resource_ref*>(arg)->deallocate(stream, ptr, bytes, alignment);
     },
     &upstream,
     &upstream};

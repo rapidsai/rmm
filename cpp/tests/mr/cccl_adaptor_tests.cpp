@@ -22,6 +22,7 @@
 #include <rmm/mr/tracking_resource_adaptor.hpp>
 
 #include <cuda/memory_resource>
+#include <cuda/stream>
 
 #include <gtest/gtest.h>
 
@@ -183,14 +184,13 @@ TEST(CallbackMRAdaptorTest, EqualityAndSharedOwnership)
   cuda_mr cuda{};
   cuda::mr::device_resource_ref upstream{cuda};
 
-  auto alloc_cb = [](std::size_t bytes, cuda::stream_ref stream, void* arg) {
-    return static_cast<cuda::mr::device_resource_ref*>(arg)->allocate(
-      stream, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+  auto alloc_cb = [](cuda::stream_ref stream, std::size_t bytes, std::size_t alignment, void* arg) {
+    return static_cast<cuda::mr::device_resource_ref*>(arg)->allocate(stream, bytes, alignment);
   };
-  auto dealloc_cb = [](void* ptr, std::size_t bytes, cuda::stream_ref stream, void* arg) {
-    static_cast<cuda::mr::device_resource_ref*>(arg)->deallocate(
-      stream, ptr, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
-  };
+  auto dealloc_cb =
+    [](cuda::stream_ref stream, void* ptr, std::size_t bytes, std::size_t alignment, void* arg) {
+      static_cast<cuda::mr::device_resource_ref*>(arg)->deallocate(stream, ptr, bytes, alignment);
+    };
 
   callback_memory_resource mr{alloc_cb, dealloc_cb, &upstream, &upstream};
   auto copy = mr;
