@@ -20,8 +20,8 @@
  * @file per_device_resource.hpp
  * @brief Management of per-device memory resources
  *
- * Provides functions to get/set the default `cuda::mr::device_resource_ref`
- * for each CUDA device. The initial resource for each device is a `cuda_memory_resource`.
+ * Provides functions to get/set the default `cuda::mr::device_resource_ref` for each CUDA device.
+ * The initial resource for each device is a `cuda_memory_resource`.
  *
  * @note Memory resources make CUDA API calls without setting the current CUDA device.
  * Therefore a memory resource should only be used with the current CUDA device set to the device
@@ -85,8 +85,8 @@ RMM_EXPORT inline auto& get_ref_map()
 /**
  * @brief Get the `cuda::mr::device_resource_ref` for the specified device.
  *
- * Returns a `cuda::mr::device_resource_ref` for the specified device. The
- * initial resource_ref references a `cuda_memory_resource`.
+ * Returns a `cuda::mr::device_resource_ref` for the specified device. The initial resource_ref
+ * references a `cuda_memory_resource`.
  *
  * `device_id.value()` must be in the range `[0, cudaGetDeviceCount())`, otherwise behavior is
  * undefined.
@@ -97,11 +97,10 @@ RMM_EXPORT inline auto& get_ref_map()
  * `reset_current_device_resource`. Concurrent calls to any of these functions will result in a
  * valid state, but the order of execution is undefined.
  *
- * @note The returned `cuda::mr::device_resource_ref` should only be used when
- * CUDA device `device_id` is the current device  (e.g. set using `cudaSetDevice()`). The behavior
- * of a `cuda::mr::device_resource_ref` is undefined if used while the active
- * CUDA device is a different device from the one that was active when the memory resource was
- * created.
+ * @note The returned `cuda::mr::device_resource_ref` should only be used when CUDA device
+ * `device_id` is the current device (e.g. set using `cudaSetDevice()`). The behavior of a
+ * `cuda::mr::device_resource_ref` is undefined if used while the active CUDA device is a different
+ * device from the one that was active when the memory resource was created.
  *
  * @param device_id The id of the target device
  * @return The current `cuda::mr::device_resource_ref` for device `device_id`
@@ -163,8 +162,7 @@ inline cuda::mr::any_device_resource set_per_device_resource(
 /**
  * @brief Get the `cuda::mr::device_resource_ref` for the current device.
  *
- * Returns the `cuda::mr::device_resource_ref` set for the current device. The
- initial resource_ref
+ * Returns the `cuda::mr::device_resource_ref` set for the current device. The initial resource_ref
  * references a `cuda_memory_resource`.
  *
  * The "current device" is the device returned by `cudaGetDevice`.
@@ -174,15 +172,12 @@ inline cuda::mr::any_device_resource set_per_device_resource(
  * `set_current_device_resource`, `reset_per_device_resource`, and
  * `reset_current_device_resource`. Concurrent calls to any of these functions will result in a
  * valid state, but the order of execution is undefined.
-
  *
- * @note The returned `cuda::mr::device_resource_ref` should only be used with
- the current CUDA device.
- * Changing the current device (e.g. using `cudaSetDevice()`) and then using the returned
+ * @note The returned `cuda::mr::device_resource_ref` should only be used with the current CUDA
+ * device. Changing the current device (e.g. using `cudaSetDevice()`) and then using the returned
  * `resource_ref` can result in undefined behavior. The behavior of a
- `cuda::mr::device_resource_ref` is
- * undefined if used while the active CUDA device is a different device from the one that was active
- * when the memory resource was created.
+ * `cuda::mr::device_resource_ref` is undefined if used while the active CUDA device is a different
+ * device from the one that was active when the memory resource was created.
  *
  * @return `cuda::mr::device_resource_ref` active for the current device
  */
