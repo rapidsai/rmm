@@ -82,13 +82,15 @@ TEST(ResourceRefConversion, ResourceToRef)
   mr_ref.deallocate_sync(ptr, 1024, rmm::CUDA_ALLOCATION_ALIGNMENT);
 }
 
-// Test conversion from cuda::mr::resource_ref<cuda::mr::host_accessible,
-// cuda::mr::device_accessible> to cuda::mr::device_resource_ref
+// Test conversion from
+// cuda::mr::synchronous_resource_ref<cuda::mr::host_accessible, cuda::mr::device_accessible> to
+// cuda::mr::synchronous_resource_ref<cuda::mr::device_accessible>
 TEST(ResourceRefConversion, HostDeviceToDeviceSync)
 {
   rmm::mr::pinned_host_memory_resource mr{};
 
-  // Create a cuda::mr::host_device_resource_ref
+  // Create a cuda::mr::synchronous_resource_ref<cuda::mr::host_accessible,
+  // cuda::mr::device_accessible>
   cuda::mr::synchronous_resource_ref<cuda::mr::host_accessible, cuda::mr::device_accessible> hd_ref{
     mr};
   static_assert(cuda::mr::synchronous_resource_with<decltype(hd_ref), cuda::mr::host_accessible>);
@@ -96,7 +98,7 @@ TEST(ResourceRefConversion, HostDeviceToDeviceSync)
   static_assert(cuda::has_property<decltype(hd_ref), cuda::mr::host_accessible>);
   static_assert(cuda::has_property<decltype(hd_ref), cuda::mr::device_accessible>);
 
-  // Convert to cuda::mr::device_resource_ref
+  // Convert to cuda::mr::synchronous_resource_ref<cuda::mr::device_accessible>
   cuda::mr::synchronous_resource_ref<cuda::mr::device_accessible> d_ref{hd_ref};
   static_assert(!cuda::mr::synchronous_resource_with<decltype(d_ref), cuda::mr::host_accessible>);
   static_assert(cuda::mr::synchronous_resource_with<decltype(d_ref), cuda::mr::device_accessible>);
