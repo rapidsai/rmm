@@ -497,7 +497,9 @@ construction and destruction of the memory resource object.
 Note that a class `thread_safe_resource_adapter` is provided which can be used to adapt a memory
 resource that is not thread safe to be thread safe (as described above). This adapter is not needed
 with any current RMM device memory resources except `fixed_slab_memory_resource`, which requires it
-for concurrent allocations or deallocations across threads.
+for concurrent stream-taking allocations or deallocations on the construction stream (for concurrent
+`allocate_sync` on a non-blocking stream, protect direct slab calls with a shared external lock
+because the adaptor's `allocate_sync` synchronizes only the default stream).
 
 ## Allocators
 

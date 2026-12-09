@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <mutex>
 #include <optional>
 
@@ -80,6 +81,9 @@ class host_func_gate_release_guard {
       cudaError_t const status = cudaStreamSynchronize(stream_->get());
       if (status != cudaSuccess) {
         ADD_FAILURE() << "cudaStreamSynchronize failed: " << cudaGetErrorString(status);
+        // The callback may still run against the stack-allocated gate; abort rather than tear it
+        // down.
+        std::terminate();
       }
     }
   }

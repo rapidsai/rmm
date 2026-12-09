@@ -41,8 +41,11 @@ namespace mr {
  * destruction, stream-ordered on the construction stream. That stream must outlive the last owner
  * on the same active CUDA device/context; stream/graph capture is not supported. Shared ownership
  * is not thread safety: carves are unsynchronized (wrap in `thread_safe_resource_adaptor` for
- * concurrent access). Intended for single-stream producers that know all buffer sizes up front,
- * not general-purpose allocation.
+ * concurrent stream-taking `allocate`/`deallocate` calls on the construction stream; for concurrent
+ * `allocate_sync` calls on a non-blocking construction stream, synchronize direct slab calls with a
+ * shared external lock because the adaptor's `allocate_sync` waits only on `cudaStreamDefault`).
+ * Intended for single-stream producers that know all buffer sizes up front, not general-purpose
+ * allocation.
  */
 class RMM_EXPORT fixed_slab_memory_resource
   : public cuda::mr::shared_resource<detail::fixed_slab_memory_resource_impl> {
