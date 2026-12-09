@@ -9,38 +9,30 @@
 
 #include <cuda/memory_resource>
 #include <cuda/stream>
-#include <cuda_runtime_api.h>
 
 #include <cstddef>
-#include <memory>
 
 RMM_NAMESPACE_BEGIN
 namespace mr {
 namespace detail {
 
 /**
- * @brief Implementation class for fixed_slab_memory_resource.
+ * @brief Implementation class for `fixed_slab_memory_resource`.
  *
  * Owns one upstream allocation of an exact, caller-specified size (the "slab") and carves
  * aligned slices from it by advancing a byte offset. Carved memory is never reused or
- * returned individually: `deallocate` performs no memory operation, and the whole slab is
- * returned to the upstream only when the last owner of the implementation is destroyed. The
- * implementation never grows; an allocation that does not fit throws `rmm::out_of_memory`.
+ * returned individually: `deallocate` and `deallocate_sync` are no-ops, and the whole slab
+ * is returned to the upstream on `construction_stream_` only when the last owner of the
+ * implementation is destroyed. The implementation never grows; an allocation that does not
+ * fit throws `rmm::out_of_memory`.
  *
- * Single-stream design: the slab is allocated on the construction stream, and every
- * `allocate`/`deallocate` call must pass that same stream (`allocate` throws `rmm::logic_error` on
- * mismatch; `noexcept` `deallocate` terminates fail-closed). Because carving is pointer arithmetic
- * and all slab work stays on one stream, no per-call CUDA calls are needed for ordering.
+ * Single-stream contract (caller-enforced, not checked at runtime): the slab is allocated
+ * on the construction stream, and every `allocate`/`deallocate` call must use that same
+ * stream so `allocate` and `deallocate` perform zero CUDA calls. `allocate_sync` carves a
+ * slice and synchronizes `construction_stream_` before returning.
  *
- * Design intent: cheap bulk carves for single-stream producers that know all sizes up front.
- * Cross-stream use is not part of this design — it would require per-stream tracking (a
- * stream registry), PTDS ownership checks, and per-call event waits/teardown fencing, which
- * are coupled features that cannot be added piecemeal. `deallocate` is a no-op because
- * lifetime belongs to the refcounted resource, not individual slices.
- *
- * The construction stream must still be live when the last owner is destroyed; the slab is
- * freed stream-ordered on it. No thread safety is provided; shared ownership is not
- * synchronization of mutable state.
+ * The construction stream must outlive the last owner. No thread safety is provided;
+ * shared ownership is not synchronization of mutable state.
  *
  * This class satisfies the CCCL `cuda::mr::resource` concept and is held by
  * `fixed_slab_memory_resource` via `cuda::mr::shared_resource` for reference-counted
@@ -60,24 +52,19 @@ class fixed_slab_memory_resource_impl final {
   fixed_slab_memory_resource_impl& operator=(fixed_slab_memory_resource_impl const&) = delete;
   fixed_slab_memory_resource_impl& operator=(fixed_slab_memory_resource_impl&&)      = delete;
 
-  [[nodiscard]] bool operator==(fixed_slab_memory_resource_impl const& other) const noexcept
-  {
-    return this == std::addressof(other);
-  }
+  RMM_EXPORT [[nodiscard]] bool operator==(
+    fixed_slab_memory_resource_impl const& other) const noexcept;
 
-  [[nodiscard]] bool operator!=(fixed_slab_memory_resource_impl const& other) const noexcept
-  {
-    return !(*this == other);
-  }
+  RMM_EXPORT [[nodiscard]] bool operator!=(
+    fixed_slab_memory_resource_impl const& other) const noexcept;
 
   /**
-   * @brief Carves an aligned slice from the slab on the recorded stream.
+   * @brief Carves an aligned slice from the slab on the construction stream.
    *
-   * The returned slice is ordered on that stream behind all prior slab work. Pure host
-   * arithmetic: no CUDA calls are made on this path.
+   * Pure host pointer arithmetic with zero CUDA calls. Device work using the returned slice
+   * on the construction stream is ordered after the slab's upstream allocation.
    *
-   * @throws rmm::logic_error if `stream` differs from the recorded stream, or `alignment`
-   * is zero or not a power of two
+   * @throws rmm::logic_error if `bytes > 0` and `alignment` is zero or not a power of two
    * @throws rmm::out_of_memory if fewer than `bytes` (plus alignment padding) remain
    */
   RMM_EXPORT [[nodiscard]] void* allocate(cuda::stream_ref stream,
@@ -85,14 +72,8 @@ class fixed_slab_memory_resource_impl final {
                                           std::size_t alignment);
 
   /**
-   * @brief No-op on the memory: carved slices are owned by the slab and released only with
-   * the resource itself.
-   *
-   * The stream is only validated against the recorded stream. Null/zero calls return
-   * before any validation and are ignored entirely. No CUDA calls are made.
-   *
-   * `noexcept` boundary: a mismatching stream cannot throw and terminates the process
-   * (fail-closed).
+   * @brief No-op: carved slices are owned by the slab and released only when the last owner
+   * is destroyed. Performs zero CUDA calls.
    */
   RMM_EXPORT void deallocate(cuda::stream_ref stream,
                              void* ptr,
@@ -100,11 +81,10 @@ class fixed_slab_memory_resource_impl final {
                              std::size_t alignment) noexcept;
 
   /**
-   * @brief Host-only carve from the slab: pure bump arithmetic, NO wait is performed.
+   * @brief Carves an aligned slice from the slab and synchronizes the construction stream
+   * before returning.
    *
-   * The caller must guarantee the recorded stream's queued work (including the slab
-   * allocation itself) has completed before host-synchronous use of the returned slice,
-   * e.g. by synchronizing the recorded stream (retrievable via `stream()`).
+   * If `bytes == 0`, returns `nullptr` without synchronizing.
    *
    * @throws rmm::logic_error if `bytes > 0` and `alignment` is zero or not a power of two
    * @throws rmm::out_of_memory if fewer than `bytes` (plus alignment padding) remain
@@ -112,80 +92,58 @@ class fixed_slab_memory_resource_impl final {
   RMM_EXPORT [[nodiscard]] void* allocate_sync(std::size_t bytes, std::size_t alignment);
 
   /**
-   * @brief Synchronous deallocation: no-op; no stream work is issued, so there is nothing
-   * to complete before returning.
+   * @brief Synchronous deallocation no-op.
    */
   RMM_EXPORT void deallocate_sync(void* ptr, std::size_t bytes, std::size_t alignment) noexcept;
 
   /**
-   * @brief The stream the slab was allocated on; every allocate/deallocate call must use it.
+   * @brief The stream the slab was allocated on.
    */
-  [[nodiscard]] cudaStream_t stream() const noexcept { return construction_stream_; }
+  RMM_EXPORT [[nodiscard]] cuda::stream_ref stream() const noexcept;
 
   /**
    * @brief Total slab capacity in bytes; never changes after construction.
    */
-  [[nodiscard]] std::size_t slab_bytes() const noexcept { return slab_bytes_; }
+  RMM_EXPORT [[nodiscard]] std::size_t slab_bytes() const noexcept;
 
   /**
    * @brief Base pointer of the slab allocated at construction; never changes after
    * construction.
    *
    * Valid while any refcounted owner is alive. Memory in the slab may only be accessed on
-   * the recorded stream (or after that stream's queued work has completed); this accessor
-   * never waits.
+   * the construction stream (or after that stream's queued work has completed); this
+   * accessor never waits.
    */
-  [[nodiscard]] void* data() const noexcept { return slab_; }
+  RMM_EXPORT [[nodiscard]] void* data() const noexcept;
 
   /**
    * @brief Bytes handed out so far, including alignment padding, excluding prospective
    * padding of failed requests.
    */
-  [[nodiscard]] std::size_t carved_bytes() const noexcept { return offset_; }
-
+  RMM_EXPORT [[nodiscard]] std::size_t carved_bytes() const noexcept;
   RMM_CONSTEXPR_FRIEND void get_property(fixed_slab_memory_resource_impl const&,
                                          cuda::mr::device_accessible) noexcept
   {
   }
 
  private:
-  // Hidden: only the constructor, destructor and four resource methods cross the ABI.
-  [[nodiscard]] RMM_HIDDEN static cudaStream_t normalize_stream(cuda::stream_ref stream) noexcept
-  {
-    // Null is normalized to the explicit legacy stream at the library boundary; the
-    // per-thread default stream stays distinct and is accepted as the recorded stream.
-    return stream.get() == nullptr ? cudaStream_t{cudaStreamLegacy} : stream.get();
-  }
-
   /**
-   * @brief Throws unless `stream` is the recorded construction stream.
+   * @brief Computes the aligned byte offset for the next allocation without advancing the
+   * cursor.
    *
-   * The single-stream contract: the slab lives on the recorded stream, and all work
-   * referencing it must use that stream.
+   * Aligns the actual address `slab_ + offset_` (not just `offset_`), because the slab base
+   * is only guaranteed to be aligned to `rmm::CUDA_ALLOCATION_ALIGNMENT` and callers may
+   * request larger alignments.
    *
-   * @throws rmm::logic_error on any other stream
-   */
-  RMM_HIDDEN void check_stream(cudaStream_t stream) const;
-
-  /**
-   * @brief Computes the start offset of a nonzero carve without mutating the cursor.
-   *
-   * The padding is derived from the low bits of the actual address `slab_ + offset_`, so a
-   * base aligned to the allocation alignment but not to a larger requested alignment still
-   * yields correctly aligned results. Modular arithmetic bounds every intermediate to
-   * `2 * (alignment - 1)`.
-   *
-   * @throws rmm::out_of_memory if `bytes` plus padding does not fit in the remaining slab
+   * @throws rmm::out_of_memory if `bytes` plus alignment padding exceeds the remaining space
    */
   RMM_HIDDEN [[nodiscard]] std::size_t carve_offset(std::size_t bytes, std::size_t alignment) const;
-
-  RMM_HIDDEN void release() noexcept;
 
   cuda::mr::any_resource<cuda::mr::device_accessible> upstream_mr_;
   std::size_t const slab_bytes_;
   std::size_t offset_{0};
   void* slab_{nullptr};
-  cudaStream_t const construction_stream_;
+  cuda::stream_ref const construction_stream_;
 };
 
 }  // namespace detail

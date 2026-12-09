@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -25,34 +26,50 @@ fixed_slab_memory_resource_impl::fixed_slab_memory_resource_impl(
   cuda::mr::any_resource<cuda::mr::device_accessible> upstream,
   cuda::stream_ref stream,
   std::size_t slab_bytes)
-  : upstream_mr_{std::move(upstream)},
-    slab_bytes_{slab_bytes},
-    construction_stream_{normalize_stream(stream)}
+  : upstream_mr_{std::move(upstream)}, slab_bytes_{slab_bytes}, construction_stream_{stream}
 {
   RMM_EXPECTS(slab_bytes != 0, "Slab size must be greater than zero.");
   RMM_EXPECTS(rmm::is_aligned(slab_bytes, rmm::CUDA_ALLOCATION_ALIGNMENT),
               "Slab size required to be a multiple of the CUDA allocation alignment");
 
-  slab_ = upstream_mr_.allocate(
-    cuda::stream_ref{construction_stream_}, slab_bytes_, rmm::CUDA_ALLOCATION_ALIGNMENT);
+  slab_ = upstream_mr_.allocate(construction_stream_, slab_bytes_, rmm::CUDA_ALLOCATION_ALIGNMENT);
   RMM_EXPECTS(slab_ != nullptr, "Upstream resource returned a null slab.", rmm::out_of_memory);
 }
 
-fixed_slab_memory_resource_impl::~fixed_slab_memory_resource_impl() noexcept { release(); }
-
-void fixed_slab_memory_resource_impl::check_stream(cudaStream_t stream) const
+fixed_slab_memory_resource_impl::~fixed_slab_memory_resource_impl() noexcept
 {
-  RMM_EXPECTS(stream == construction_stream_,
-              "fixed_slab_memory_resource is single-stream: the slab lives on the stream it "
-              "was allocated on, and all allocate/deallocate calls must use that stream.",
-              rmm::logic_error);
+  if (rmm::process_is_exiting()) { return; }
+  upstream_mr_.deallocate(construction_stream_, slab_, slab_bytes_, rmm::CUDA_ALLOCATION_ALIGNMENT);
 }
+
+bool fixed_slab_memory_resource_impl::operator==(
+  fixed_slab_memory_resource_impl const& other) const noexcept
+{
+  return this == std::addressof(other);
+}
+
+bool fixed_slab_memory_resource_impl::operator!=(
+  fixed_slab_memory_resource_impl const& other) const noexcept
+{
+  return !(*this == other);
+}
+
+cuda::stream_ref fixed_slab_memory_resource_impl::stream() const noexcept
+{
+  return construction_stream_;
+}
+
+std::size_t fixed_slab_memory_resource_impl::slab_bytes() const noexcept { return slab_bytes_; }
+
+void* fixed_slab_memory_resource_impl::data() const noexcept { return slab_; }
+
+std::size_t fixed_slab_memory_resource_impl::carved_bytes() const noexcept { return offset_; }
 
 std::size_t fixed_slab_memory_resource_impl::carve_offset(std::size_t bytes,
                                                           std::size_t alignment) const
 {
-  auto const effective = std::max(alignment, rmm::CUDA_ALLOCATION_ALIGNMENT);
-  auto const remaining = slab_bytes_ - offset_;
+  auto const required_alignment = std::max(alignment, rmm::CUDA_ALLOCATION_ALIGNMENT);
+  auto const remaining          = slab_bytes_ - offset_;
 
   if (bytes > remaining) {
     throw rmm::out_of_memory{std::string{"Failed to allocate "} + std::to_string(bytes) +
@@ -60,19 +77,18 @@ std::size_t fixed_slab_memory_resource_impl::carve_offset(std::size_t bytes,
                              " bytes remaining"};
   }
 
-  // Compute the padding needed to align the actual address `slab_ + offset_`, not just the
-  // offset: a base aligned to the allocation alignment but not to a larger alignment must
-  // still produce a correctly aligned result. Both masked operands are at most `effective - 1`,
-  // so the intermediate
-  // sum is in range for every representable power-of-two alignment.
-  auto const mask    = effective - 1;
+  // Compute the padding needed to align the actual address `slab_ + offset_` (not just
+  // `offset_`), since the slab base is only guaranteed to be aligned to
+  // `rmm::CUDA_ALLOCATION_ALIGNMENT` and callers may request larger alignments. Masking both
+  // terms keeps the intermediate sum bounded by `2 * (required_alignment - 1)`.
+  auto const mask    = required_alignment - 1;
   auto const base    = reinterpret_cast<std::uintptr_t>(slab_);
   auto const low     = ((base & mask) + (offset_ & mask)) & mask;
-  auto const padding = (effective - low) & mask;
+  auto const padding = (required_alignment - low) & mask;
 
   if (padding > remaining - bytes) {
     throw rmm::out_of_memory{std::string{"Failed to allocate "} + std::to_string(bytes) +
-                             " bytes aligned to " + std::to_string(effective) +
+                             " bytes aligned to " + std::to_string(required_alignment) +
                              " bytes from fixed slab with " + std::to_string(remaining) +
                              " bytes remaining"};
   }
@@ -80,32 +96,26 @@ std::size_t fixed_slab_memory_resource_impl::carve_offset(std::size_t bytes,
   return offset_ + padding;
 }
 
-void* fixed_slab_memory_resource_impl::allocate(cuda::stream_ref stream,
+void* fixed_slab_memory_resource_impl::allocate(cuda::stream_ref,
                                                 std::size_t bytes,
                                                 std::size_t alignment)
 {
-  // Stream validation comes FIRST: even a zero-byte carve must reject a wrong stream, so
-  // the mismatch never slips through a size edge case.
-  check_stream(normalize_stream(stream));
-  // Every carve is pure host arithmetic ordered behind the slab allocation on the recorded
-  // stream. The carve issues no stream work — ordering comes from check_stream and the
-  // single-stream slab contract — so delegating to the sync body cannot disturb the recorded
-  // stream.
-  return allocate_sync(bytes, alignment);
+  if (bytes == 0) { return nullptr; }
+
+  RMM_EXPECTS(rmm::is_supported_alignment(alignment), "Allocation alignment is not a power of 2.");
+
+  // Carving is pure host pointer arithmetic with no CUDA calls; device work using the returned
+  // slice on the construction stream is ordered after the slab's upstream allocation.
+  auto const start = carve_offset(bytes, alignment);
+  offset_          = start + bytes;
+  return static_cast<std::byte*>(slab_) + static_cast<std::ptrdiff_t>(start);
 }
 
-void fixed_slab_memory_resource_impl::deallocate(cuda::stream_ref stream,
-                                                 void* ptr,
-                                                 std::size_t bytes,
-                                                 std::size_t alignment) noexcept
+void fixed_slab_memory_resource_impl::deallocate(cuda::stream_ref,
+                                                 void*,
+                                                 std::size_t,
+                                                 std::size_t) noexcept
 {
-  // Documented contract: null/zero calls are ignored WITHOUT validation.
-  if (bytes == 0 || ptr == nullptr) { return; }
-  // noexcept path: cannot throw rmm::logic_error, so the mismatch fails closed directly
-  // (branch-only, zero allocation) — the same contract the throwing paths enforce.
-  if (normalize_stream(stream) != construction_stream_) { std::terminate(); }
-  // No stream work to undo, so the body is exactly the sync no-op.
-  deallocate_sync(ptr, bytes, alignment);
 }
 
 void* fixed_slab_memory_resource_impl::allocate_sync(std::size_t bytes, std::size_t alignment)
@@ -114,30 +124,13 @@ void* fixed_slab_memory_resource_impl::allocate_sync(std::size_t bytes, std::siz
 
   RMM_EXPECTS(rmm::is_supported_alignment(alignment), "Allocation alignment is not a power of 2.");
 
-  // Host-only carve per design: NO wait is performed. The caller must have synchronized the
-  // recorded stream before host-synchronous use of the slice.
   auto const start = carve_offset(bytes, alignment);
-  auto const end   = start + bytes;
-  offset_          = end;
-  return static_cast<std::byte*>(slab_) + start;
+  RMM_CUDA_TRY(cudaStreamSynchronize(construction_stream_.get()));
+  offset_ = start + bytes;
+  return static_cast<std::byte*>(slab_) + static_cast<std::ptrdiff_t>(start);
 }
 
-void fixed_slab_memory_resource_impl::deallocate_sync(void*, std::size_t, std::size_t) noexcept
-{
-  // Neither sync entry point issues stream work, so no stream argument could mismatch.
-}
-
-void fixed_slab_memory_resource_impl::release() noexcept
-{
-  if (rmm::process_is_exiting()) { return; }
-
-  // Stream-ordered free on the recorded stream. It is NOT necessarily complete on return;
-  // the upstream resource owns completion. The contract is only that no work outside the
-  // recorded stream can touch the freed region afterwards, which the single-stream rule
-  // guarantees.
-  upstream_mr_.deallocate(
-    cuda::stream_ref{construction_stream_}, slab_, slab_bytes_, rmm::CUDA_ALLOCATION_ALIGNMENT);
-}
+void fixed_slab_memory_resource_impl::deallocate_sync(void*, std::size_t, std::size_t) noexcept {}
 
 }  // namespace detail
 }  // namespace mr

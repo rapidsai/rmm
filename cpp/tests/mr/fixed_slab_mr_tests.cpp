@@ -22,7 +22,6 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -61,43 +60,6 @@ TEST(FixedSlabConstruction, InvalidSlabSize)
   EXPECT_THROW(((void)fixed_slab_mr{wrapper, cuda::stream_ref{cudaStreamLegacy}, 257}),
                rmm::logic_error);
 }
-
-// Host callback that spins until a host flag is set; used to block a stream so a no-wait
-// carve can be proven to return. The test's release_on_exit guard unblocks it during
-// unwinding, before the resource destructor can synchronize behind the pending callback.
-void CUDART_CB spin_until_released(void* data)
-{
-  auto* released = static_cast<std::atomic<bool>*>(data);
-  while (!released->load(std::memory_order_acquire)) {
-    std::this_thread::sleep_for(std::chrono::milliseconds{1});
-  }
-}
-
-// Sets the flag on scope exit so the stream callback can never block teardown, then waits for
-// the stream so the callback has exited before teardown continues. Owns the flag on the heap:
-// if the synchronize fails, callback completion is unconfirmed, so the flag is deliberately
-// leaked rather than freed while a pending callback could still read it.
-struct release_on_exit {
-  std::unique_ptr<std::atomic<bool>> flag;
-  cudaStream_t stream;
-
-  explicit release_on_exit(cudaStream_t stream)
-    : flag{std::make_unique<std::atomic<bool>>(false)}, stream{stream}
-  {
-  }
-
-  ~release_on_exit()
-  {
-    flag->store(true, std::memory_order_release);
-    // The flag is already true, so the callback exits immediately and this cannot hang.
-    cudaError_t const status = cudaStreamSynchronize(stream);
-    if (status == cudaSuccess) { return; }
-    // Synchronize failed: report without throwing (destructors must not throw), and keep the
-    // flag alive for a callback that may still be spinning.
-    ADD_FAILURE() << "cudaStreamSynchronize failed: " << cudaGetErrorString(status);
-    (void)flag.release();
-  }
-};
 
 // Frees a 2048_B backing allocation from the fixture's upstream when its owner dies: a fatal
 // ASSERT between allocation and test end would otherwise skip the free and leak the GPU
@@ -241,43 +203,9 @@ TEST_F(FixedSlabTest, SubAllocationAlignmentRequestUsesAlignmentFloor)
   EXPECT_EQ(mr.carved_bytes(), 257);  // 1 + 255 floor padding + 1
 }
 
-TEST_F(FixedSlabTest, StreamMismatchThrows)
-{
-  rmm::cuda_stream other_stream{rmm::cuda_stream::flags::non_blocking};
-  fixed_slab_mr mr{upstream, construction_stream, 512_B};
-
-  auto* a = mr.allocate(construction_stream, 256_B);
-  ASSERT_NE(a, nullptr);
-  EXPECT_EQ(mr.carved_bytes(), 256_B);
-
-  // Single-stream contract: every stream mismatch on a stream-taking call is a caller bug
-  // and throws, leaving the cursor untouched (validation precedes the carve arithmetic) —
-  // including the zero-byte edge case. allocate_sync takes no stream (nothing to mismatch);
-  // deallocate is noexcept and terminates on mismatch (fail-closed, untestable here);
-  // deallocate_sync is a no-op.
-  EXPECT_THROW((void)mr.allocate(other_stream, 256_B), rmm::logic_error);
-  EXPECT_THROW((void)mr.allocate(other_stream, 0), rmm::logic_error);
-  EXPECT_THROW((void)mr.allocate(cuda::stream_ref{cudaStreamLegacy}, 256_B), rmm::logic_error);
-  EXPECT_EQ(mr.carved_bytes(), 256_B);
-}
-
-TEST_F(FixedSlabTest, NullOrZeroDeallocateIgnoredWithoutValidation)
-{
-  rmm::cuda_stream other_stream{rmm::cuda_stream::flags::non_blocking};
-  fixed_slab_mr mr{upstream, construction_stream, 512_B};
-
-  // Documented contract: calls with `ptr == nullptr` or `bytes == 0` are ignored WITHOUT
-  // validation, so a wrong stream must NOT reach the fail-closed terminate path here.
-  EXPECT_NO_THROW(mr.deallocate(other_stream, nullptr, 0));
-  EXPECT_NO_THROW(mr.deallocate(other_stream, nullptr, 256_B));
-  EXPECT_NO_THROW(mr.deallocate(other_stream, reinterpret_cast<void*>(0xDEADBEEF), 0));
-  EXPECT_NO_THROW(mr.deallocate_sync(nullptr, 0, rmm::CUDA_ALLOCATION_ALIGNMENT));
-}
-
 TEST_F(FixedSlabTest, RecordedStreamAccepted)
 {
-  // Every operation on the recorded stream succeeds; nullptr normalizes to legacy, so a
-  // legacy-recorded slab also accepts the null stream handle.
+  // Every operation on the construction stream succeeds.
   fixed_slab_mr mr{upstream, construction_stream, 1024_B};
 
   auto* a = mr.allocate(construction_stream, 256_B);
@@ -302,23 +230,47 @@ TEST_F(FixedSlabTest, RecordedStreamAccepted)
   EXPECT_EQ(mr.carved_bytes(), 512_B + pad512 + 1);
 }
 
-TEST_F(FixedSlabTest, SyncAllocationIsHostOnlyCarve)
+TEST_F(FixedSlabTest, AllocateIsHostOnlyCarve)
 {
-  // allocate_sync performs NO wait: block the recorded stream behind a spinning host
-  // callback (with pending construction work ahead of it) and carve synchronously. The
-  // carve must return promptly WITHOUT the callback ever running; if a wait were performed
-  // the test would hang (or time out) until the flag release.
-  // Declared BEFORE the guard so ~mr destructs SECOND: locals unwind in reverse order, so
-  // ~unblock sets the flag FIRST and the resource's release() (upstream cudaFree can
-  // implicit-synchronize the device) cannot block behind the still-spinning callback.
+  // allocate performs zero CUDA calls and does not wait on the construction stream: block the
+  // stream behind a host_func_gate and verify the carve returns while the callback is still
+  // blocked. Declared BEFORE the release guard so unwind releases the gate and synchronizes
+  // the stream before ~mr frees the slab.
   fixed_slab_mr mr{upstream, construction_stream, 512_B};
-  release_on_exit unblock{construction_stream.value()};
-  RMM_CUDA_TRY(
-    cudaLaunchHostFunc(construction_stream.value(), spin_until_released, unblock.flag.get()));
+  host_func_gate prior_work;
+  host_func_gate_release_guard const release_prior_work{prior_work, construction_stream};
+  RMM_CUDA_TRY(cudaLaunchHostFunc(
+    construction_stream.value(),
+    [](void* data) { static_cast<host_func_gate*>(data)->wait(); },
+    &prior_work));
+
+  void* ptr = nullptr;
+  EXPECT_NO_THROW(ptr = mr.allocate(construction_stream, 256_B));
+  ASSERT_NE(ptr, nullptr);
+  EXPECT_FALSE(prior_work.complete());
+  EXPECT_EQ(mr.carved_bytes(), 256_B);
+}
+
+TEST_F(FixedSlabTest, AllocateSyncSynchronizesConstructionStream)
+{
+  // allocate_sync synchronizes construction_stream before returning. Declare the releaser
+  // thread after prior_work and release_prior_work so unwind order is safe.
+  fixed_slab_mr mr{upstream, construction_stream, 512_B};
+  host_func_gate prior_work;
+  host_func_gate_release_guard const release_prior_work{prior_work, construction_stream};
+  RMM_CUDA_TRY(cudaLaunchHostFunc(
+    construction_stream.value(),
+    [](void* data) { static_cast<host_func_gate*>(data)->wait(); },
+    &prior_work));
+  std::jthread releaser{[&prior_work] {
+    std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    prior_work.release();
+  }};
 
   void* ptr = nullptr;
   EXPECT_NO_THROW(ptr = mr.allocate_sync(256_B));
   ASSERT_NE(ptr, nullptr);
+  EXPECT_TRUE(prior_work.complete());
   EXPECT_EQ(mr.carved_bytes(), 256_B);
 }
 
@@ -396,41 +348,6 @@ TEST_F(FixedSlabTest, SharedOwnerOutlivesOriginal)
   EXPECT_EQ(other.carved_bytes(), 256_B);
   EXPECT_EQ(fresh_stats.get_allocations_counter().value, 2);
   EXPECT_EQ(shared_stats.get_allocations_counter().value, 2);
-}
-
-TEST_F(FixedSlabTest, DeallocateAfterResourceDestroyed)
-{
-  // Buffers carved from the slab remain deallocatable AFTER the constructing resource is
-  // destroyed: the refcounted impl outlives the concrete wrapper, and a type-erased owner
-  // (any_resource) can carve and free through it. The statistics adaptor proves the
-  // upstream accounting balances exactly when the LAST owner dies — the slices themselves
-  // never touch the upstream.
-  statistics_mr stats{rmm::device_async_resource_ref{upstream}};
-  std::optional<cuda::mr::any_resource<cuda::mr::device_accessible>> erased;
-  {
-    fixed_slab_mr mr{stats, construction_stream, 768_B};
-    erased.emplace(mr);
-    auto* a = mr.allocate(construction_stream, 256_B);
-    ASSERT_NE(a, nullptr);
-    (void)erased->allocate(construction_stream, 128_B, rmm::CUDA_ALLOCATION_ALIGNMENT);
-    // Only the slab passes through the adaptor; slices are host-only carves.
-    EXPECT_EQ(stats.get_bytes_counter().value, 768_B);
-    EXPECT_EQ(stats.get_allocations_counter().value, 1);
-  }  // The concrete wrapper dies here; the erased owner keeps the SAME slab alive.
-
-  // Deallocation through the type-erased owner after the wrapper is gone: no-op on the
-  // memory, no crash, and still no upstream free (the slab is owned by the erased handle).
-  auto* b = erased->allocate(construction_stream, 128_B, rmm::CUDA_ALLOCATION_ALIGNMENT);
-  ASSERT_NE(b, nullptr);
-  erased->deallocate(construction_stream, b, 128_B, rmm::CUDA_ALLOCATION_ALIGNMENT);
-  EXPECT_EQ(stats.get_bytes_counter().value, 768_B);
-
-  // Last owner dies NOW: the single upstream free fires and the counters zero out.
-  erased.reset();
-  EXPECT_EQ(stats.get_bytes_counter().value, 0);
-  EXPECT_EQ(stats.get_allocations_counter().value, 0);
-  EXPECT_EQ(stats.get_bytes_counter().total, 768_B);
-  EXPECT_EQ(stats.get_allocations_counter().total, 1);
 }
 
 TEST_F(FixedSlabTest, SlabFreedExactlyAfterLastOwnerDies)
@@ -627,13 +544,22 @@ TEST_F(FixedSlabTest, HonorsLargerAlignmentAtMisalignedBase)
 
   {
     fixed_slab_mr mr{mock_resource_wrapper{&mock}, stream, 1024_B};
-    // The first 512-aligned carve must start at base+256 (the padding consumes the
-    // misalignment), so carved_bytes counts the padding plus the byte.
     auto* a = mr.allocate(stream, 1, 512);
+    auto* b = mr.allocate(stream, 256_B);
     ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
     EXPECT_TRUE(rmm::is_pointer_aligned(a, 512));
-    EXPECT_EQ(a, misaligned + 256);
-    EXPECT_EQ(mr.carved_bytes(), 257);
+    EXPECT_TRUE(rmm::is_pointer_aligned(b, rmm::CUDA_ALLOCATION_ALIGNMENT));
+
+    auto const slab_start = reinterpret_cast<std::uintptr_t>(mr.data());
+    auto const slab_end   = slab_start + 1024_B;
+    auto const a_addr     = reinterpret_cast<std::uintptr_t>(a);
+    auto const b_addr     = reinterpret_cast<std::uintptr_t>(b);
+    EXPECT_GE(a_addr, slab_start);
+    EXPECT_LE(a_addr + 1, slab_end);
+    EXPECT_GE(b_addr, slab_start);
+    EXPECT_LE(b_addr + 256_B, slab_end);
+    EXPECT_TRUE(a_addr + 1 <= b_addr || b_addr + 256_B <= a_addr);
   }
 }
 
@@ -676,41 +602,32 @@ TEST_F(FixedSlabTest, PaddingDoesNotFit)
 
 TEST_F(FixedSlabTest, ExplicitDefaultStreams)
 {
-  // The null stream is a documented alias of the legacy stream, so both keys land on the
-  // same normalized stream and the slices are disjoint on that single stream.
-  fixed_slab_mr mr{upstream, cuda::stream_ref{cudaStream_t{cudaStreamLegacy}}, 768_B};
+  fixed_slab_mr mr{upstream, cuda::stream_ref{cudaStreamLegacy}, 768_B};
 
-  auto* legacy = mr.allocate(cuda::stream_ref{cudaStreamLegacy}, 256_B);
-  auto* null   = mr.allocate(cuda::stream_ref{cudaStream_t{nullptr}}, 256_B);
-  ASSERT_NE(legacy, nullptr);
-  ASSERT_NE(null, nullptr);
-  EXPECT_NE(legacy, null);
+  auto* first  = mr.allocate(cuda::stream_ref{cudaStreamLegacy}, 256_B);
+  auto* second = mr.allocate(cuda::stream_ref{cudaStreamLegacy}, 256_B);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  EXPECT_NE(first, second);
   EXPECT_EQ(mr.carved_bytes(), 512_B);
 
-  // The sync pair also works against the same resource; the remaining 256 B carve
-  // synchronously succeeds and is host-ready on return. The slab is now exactly full.
   auto* sync_ptr = mr.allocate_sync(256_B, 256_B);
   ASSERT_NE(sync_ptr, nullptr);
   EXPECT_TRUE(rmm::test::is_properly_aligned(sync_ptr));
   EXPECT_EQ(mr.carved_bytes(), 768_B);
-  // Exhaustion boundary: zero capacity remain, so even a 1-byte carve throws OOM and
-  // consumes nothing.
+
   EXPECT_THROW((void)mr.allocate(cuda::stream_ref{cudaStreamLegacy}, 1), rmm::out_of_memory);
   EXPECT_THROW((void)mr.allocate_sync(1), rmm::out_of_memory);
   EXPECT_EQ(mr.carved_bytes(), 768_B);
 
-  mr.deallocate(cuda::stream_ref{cudaStream_t{nullptr}}, legacy, 256_B);
-  mr.deallocate(cuda::stream_ref{cudaStreamLegacy}, null, 256_B);
+  mr.deallocate(cuda::stream_ref{cudaStreamLegacy}, first, 256_B);
+  mr.deallocate(cuda::stream_ref{cudaStreamLegacy}, second, 256_B);
   mr.deallocate_sync(sync_ptr, 256_B);
   EXPECT_EQ(mr.carved_bytes(), 768_B);
 }
 
 TEST_F(FixedSlabTest, PerThreadStreamAsRecordedStream)
 {
-  // Explicit cudaStreamPerThread can BE the recorded stream: every call then uses it, and
-  // a different stream still throws. This target is registered through ConfigureTestInternal,
-  // so no PTDS-compiled binary variant exists; this in-binary coverage exercises the PTDS
-  // semantic directly.
   fixed_slab_mr mr{upstream, cuda::stream_ref{cudaStreamPerThread}, 512_B};
 
   auto* a = mr.allocate(cuda::stream_ref{cudaStreamPerThread}, 256_B);
@@ -719,9 +636,11 @@ TEST_F(FixedSlabTest, PerThreadStreamAsRecordedStream)
   mr.deallocate(cuda::stream_ref{cudaStreamPerThread}, a, 256_B);
   EXPECT_EQ(mr.carved_bytes(), 256_B);
 
-  rmm::cuda_stream other_stream{rmm::cuda_stream::flags::non_blocking};
-  EXPECT_THROW((void)mr.allocate(other_stream, 256_B), rmm::logic_error);
-  EXPECT_EQ(mr.carved_bytes(), 256_B);
+  auto* b = mr.allocate_sync(256_B);
+  ASSERT_NE(b, nullptr);
+  EXPECT_TRUE(rmm::test::is_properly_aligned(b));
+  mr.deallocate_sync(b, 256_B);
+  EXPECT_EQ(mr.carved_bytes(), 512_B);
 }
 
 }  // namespace

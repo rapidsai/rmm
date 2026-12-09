@@ -4,6 +4,7 @@
  */
 
 #include "../byte_literals.hpp"
+#include "test_utils.hpp"
 
 #include <rmm/aligned.hpp>
 #include <rmm/cuda_device.hpp>
@@ -25,11 +26,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -38,43 +37,6 @@ namespace {
 using cuda_mr     = rmm::mr::cuda_memory_resource;
 using pool_mr     = rmm::mr::pool_memory_resource;
 using limiting_mr = rmm::mr::limiting_resource_adaptor;
-
-class host_func_gate {
- public:
-  void wait()
-  {
-    std::unique_lock<std::mutex> lock{mutex_};
-    EXPECT_TRUE(condition_.wait_for(lock, std::chrono::seconds{10}, [this] { return released_; }));
-    complete_.store(true);
-  }
-
-  void release()
-  {
-    {
-      std::lock_guard<std::mutex> lock{mutex_};
-      released_ = true;
-    }
-    condition_.notify_one();
-  }
-
-  bool complete() const { return complete_.load(); }
-
- private:
-  std::mutex mutex_;
-  std::condition_variable condition_;
-  bool released_{false};
-  std::atomic<bool> complete_{false};
-};
-
-class host_func_gate_release_guard {
- public:
-  explicit host_func_gate_release_guard(host_func_gate& gate) : gate_{gate} {}
-
-  ~host_func_gate_release_guard() { gate_.release(); }
-
- private:
-  host_func_gate& gate_;
-};
 
 TEST(PoolTest, ThrowMaxLessThanInitial)
 {
