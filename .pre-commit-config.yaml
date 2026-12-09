@@ -121,6 +121,7 @@ repos:
             cpp/benchmarks/utilities/rapidcsv[.]h$
           )
       - id: verify-alpha-spec
+        args: ["--fix", "--mode", "release"]
       - id: verify-hardcoded-version
         exclude: |
           (?x)
