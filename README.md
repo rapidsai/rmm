@@ -318,6 +318,23 @@ A coalescing, best-fit pool sub-allocator.
 A memory resource that can only allocate a single fixed size. Average allocation and deallocation
 cost is constant.
 
+### `fixed_slab_memory_resource`
+
+A single-thread, single-device, single-stream bump allocator from a single fixed-size backing slab.
+Every allocation is aligned to at least `rmm::CUDA_ALLOCATION_ALIGNMENT`.
+
+This allocator performs one allocation, at construction time, on the provided stream. It then
+services allocation requests from that slab (throwing `rmm::out_of_memory` if remaining capacity is
+exceeded, with no-op individual deallocations), performing one deallocation on that stream when the
+last owner is destroyed.
+
+Allocations _must_ be made on the stream (and device) provided at construction time (not checked at
+runtime). All usage of allocations must be stream ordered by the caller (after the allocation and
+before the destruction of the memory resource).
+
+This resource is not thread safe: allocations made from multiple threads must, in addition to
+obeying the "single stream" requirement, also ensure synchronization between threads themselves.
+
 ### `binning_memory_resource`
 
 Configurable to use multiple upstream memory resources for allocations that fall within different
@@ -479,7 +496,10 @@ construction and destruction of the memory resource object.
 
 Note that a class `thread_safe_resource_adapter` is provided which can be used to adapt a memory
 resource that is not thread safe to be thread safe (as described above). This adapter is not needed
-with any current RMM device memory resources.
+with any current RMM device memory resources except `fixed_slab_memory_resource`, which requires it
+for concurrent stream-taking allocations or deallocations on the construction stream (for concurrent
+`allocate_sync` on a non-blocking stream, protect direct slab calls with a shared external lock
+because the adaptor's `allocate_sync` synchronizes only the default stream).
 
 ## Allocators
 
