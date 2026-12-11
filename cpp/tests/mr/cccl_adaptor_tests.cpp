@@ -20,8 +20,8 @@
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 #include <rmm/mr/thread_safe_resource_adaptor.hpp>
 #include <rmm/mr/tracking_resource_adaptor.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <gtest/gtest.h>
@@ -75,7 +75,7 @@ template <typename AdaptorType>
 struct CcclAdaptorTest : public ::testing::Test {
   cuda_mr cuda{};
   AdaptorType mr{make_mr()};
-  rmm::device_async_resource_ref ref{mr};
+  cuda::mr::device_resource_ref ref{mr};
   rmm::cuda_stream stream{};
 
   AdaptorType make_mr()
@@ -132,7 +132,7 @@ TYPED_TEST(CcclAdaptorTest, Equality)
 
 TYPED_TEST(CcclAdaptorTest, GetUpstreamResource)
 {
-  rmm::device_async_resource_ref expected{this->cuda};
+  cuda::mr::device_resource_ref expected{this->cuda};
   EXPECT_EQ(this->mr.get_upstream_resource(), expected);
 }
 
@@ -182,14 +182,14 @@ TEST(ArenaMRAdaptorTest, EqualityAndSharedOwnership)
 TEST(CallbackMRAdaptorTest, EqualityAndSharedOwnership)
 {
   cuda_mr cuda{};
-  rmm::device_async_resource_ref upstream{cuda};
+  cuda::mr::device_resource_ref upstream{cuda};
 
   auto alloc_cb = [](cuda::stream_ref stream, std::size_t bytes, std::size_t alignment, void* arg) {
-    return static_cast<rmm::device_async_resource_ref*>(arg)->allocate(stream, bytes, alignment);
+    return static_cast<cuda::mr::device_resource_ref*>(arg)->allocate(stream, bytes, alignment);
   };
   auto dealloc_cb =
     [](cuda::stream_ref stream, void* ptr, std::size_t bytes, std::size_t alignment, void* arg) {
-      static_cast<rmm::device_async_resource_ref*>(arg)->deallocate(stream, ptr, bytes, alignment);
+      static_cast<cuda::mr::device_resource_ref*>(arg)->deallocate(stream, ptr, bytes, alignment);
     };
 
   callback_memory_resource mr{alloc_cb, dealloc_cb, &upstream, &upstream};

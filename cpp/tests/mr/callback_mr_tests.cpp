@@ -11,8 +11,8 @@
 #include <rmm/error.hpp>
 #include <rmm/mr/callback_memory_resource.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <gmock/gmock.h>
@@ -34,18 +34,18 @@ TEST(CallbackTest, TestCallbacksAreInvoked)
   auto const alignment = std::size_t{128};
   auto base_mr         = mock_resource();
   auto base_wrapper    = mock_resource_wrapper{&base_mr};
-  auto base_ref        = device_async_resource_ref{base_wrapper};
+  auto base_ref        = cuda::mr::device_resource_ref{base_wrapper};
   EXPECT_CALL(base_mr, allocate(_, size, alignment)).Times(1);
   EXPECT_CALL(base_mr, deallocate(_, _, size, alignment)).Times(1);
 
   auto allocate_callback =
     [](cuda::stream_ref stream, std::size_t size, std::size_t alignment, void* arg) {
-      auto base_mr = *static_cast<rmm::device_async_resource_ref*>(arg);
+      auto base_mr = *static_cast<cuda::mr::device_resource_ref*>(arg);
       return base_mr.allocate(stream, size, alignment);
     };
   auto deallocate_callback =
     [](cuda::stream_ref stream, void* ptr, std::size_t size, std::size_t alignment, void* arg) {
-      auto base_mr = *static_cast<rmm::device_async_resource_ref*>(arg);
+      auto base_mr = *static_cast<cuda::mr::device_resource_ref*>(arg);
       base_mr.deallocate(stream, ptr, size, alignment);
     };
   auto mr =
@@ -161,14 +161,14 @@ TEST(CallbackTest, LoggingTest)
   auto allocate_callback =
     [](cuda::stream_ref stream, std::size_t size, std::size_t alignment, void* arg) {
       std::cout << "Allocating " << size << " bytes" << std::endl;
-      auto base_mr = *static_cast<rmm::device_async_resource_ref*>(arg);
+      auto base_mr = *static_cast<cuda::mr::device_resource_ref*>(arg);
       return base_mr.allocate(stream, size, alignment);
     };
 
   auto deallocate_callback =
     [](cuda::stream_ref stream, void* ptr, std::size_t size, std::size_t alignment, void* arg) {
       std::cout << "Deallocating " << size << " bytes" << std::endl;
-      auto base_mr = *static_cast<rmm::device_async_resource_ref*>(arg);
+      auto base_mr = *static_cast<cuda::mr::device_resource_ref*>(arg);
       base_mr.deallocate(stream, ptr, size, alignment);
     };
   auto mr =
