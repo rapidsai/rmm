@@ -1,3 +1,45 @@
+# rmm 26.12.00 (9 Dec 2026)
+
+### 🚨 Breaking Changes
+* Remove deprecated CUDA stream-view APIs by @bdice in https://github.com/rapidsai/rmm/pull/2552
+* Tighten CUDA stream initialization and synchronization by @bdice in https://github.com/rapidsai/rmm/pull/2546
+* Fix callback resource alignment forwarding by @nethum529 in https://github.com/rapidsai/rmm/pull/2588
+* Restore Python CallbackMemoryResource callback signatures by @bdice in https://github.com/rapidsai/rmm/pull/2595
+### 🐛 Bug Fixes
+* Fix captured CUDA 13 copies by @saptarshihalder in https://github.com/rapidsai/rmm/pull/2559
+* Use per-thread seeds and smaller sizes in multithreaded random allocation tests by @bdice in https://github.com/rapidsai/rmm/pull/2583
+* Fetch rapids-cmake cmake-format with GitHub authentication by @bdice in https://github.com/rapidsai/rmm/pull/2479
+* Disable module scanning in Python cmakelists by @wence- in https://github.com/rapidsai/rmm/pull/2596
+* Synchronize the device before destroying the async memory resource's pool by @bdice in https://github.com/rapidsai/rmm/pull/2598
+* Avoid CMake 4.5 CUDA target export incompatibility by @vyasr in https://github.com/rapidsai/rmm/pull/2611
+* Reject allocation sizes that overflow when aligned in pool and arena resources by @0z5a in https://github.com/rapidsai/rmm/pull/2614
+### 📖 Documentation
+### 🛠️ Improvements
+* docs-build: switch to RTX Pro 6000 by @jameslamb in https://github.com/rapidsai/rmm/pull/2542
+* RM unused version-map parameter from GHA workflows by @josephine-wolf-oberholtzer in https://github.com/rapidsai/rmm/pull/2551
+* Use new `verify-dependencies` hook from pre-commit-hooks by @KyleFromNVIDIA in https://github.com/rapidsai/rmm/pull/2555
+* Update Doxygen to 1.18.0 by @vuule in https://github.com/rapidsai/rmm/pull/2550
+* ci: use proxy cache for pypi.anaconda.org, remove pip indices from dependencies.yaml by @jameslamb in https://github.com/rapidsai/rmm/pull/2585
+* Drop Python 3.11 support by @jameslamb in https://github.com/rapidsai/rmm/pull/2586
+* Raise cuda-core minimum to 1.0 by @vyasr in https://github.com/rapidsai/rmm/pull/2580
+* Use new `constraints` type from DFG by @KyleFromNVIDIA in https://github.com/rapidsai/rmm/pull/2593
+* CI: Seed pre-commit cache from main builds by @bdice in https://github.com/rapidsai/rmm/pull/2574
+* CI: Combine C++ and Python wheel builds by @bdice in https://github.com/rapidsai/rmm/pull/2577
+* Support latest rattler-build in conda packaging by @vyasr in https://github.com/rapidsai/rmm/pull/2592
+* Remove temporary rattler-build installer by @vyasr in https://github.com/rapidsai/rmm/pull/2594
+* Remove CI telemetry setup and reporting by @msarahan in https://github.com/rapidsai/rmm/pull/2597
+* Remove unneeded quotes from Conda recipe context by @KyleFromNVIDIA in https://github.com/rapidsai/rmm/pull/2600
+* Remove `constraints` argument from `rapids-generate-pip-constraints` by @KyleFromNVIDIA in https://github.com/rapidsai/rmm/pull/2601
+* Build and test with CUDA 13.4.3 by @jameslamb in https://github.com/rapidsai/rmm/pull/2602
+* ci: Revert matrix_type overrides in for CUDA 13.4 by @jameslamb in https://github.com/rapidsai/rmm/pull/2605
+
+## New Contributors
+* @vuule made their first contribution in https://github.com/rapidsai/rmm/pull/2550
+* @saptarshihalder made their first contribution in https://github.com/rapidsai/rmm/pull/2559
+* @0z5a made their first contribution in https://github.com/rapidsai/rmm/pull/2614
+
+**Full Changelog**: https://github.com/rapidsai/rmm/compare/v26.12.00a...release/26.12
+
 # rmm 26.10.00 (7 Oct 2026)
 
 ### 🚨 Breaking Changes
