@@ -67,9 +67,9 @@ cdef extern from * nogil:
         }
     };
     """
-    cdef cppclass device_async_resource_ref \
+    cdef cppclass device_resource_ref \
             "cython_device_async_resource_ref":
-        device_async_resource_ref() noexcept
+        device_resource_ref() noexcept
         void* allocate(
             stream_ref stream, size_t bytes, size_t alignment
         ) except +
@@ -79,6 +79,9 @@ cdef extern from * nogil:
             size_t bytes,
             size_t alignment
         ) noexcept
+
+
+ctypedef device_resource_ref device_async_resource_ref
 
 
 cdef extern from "rmm/aligned.hpp" namespace "rmm" nogil:
