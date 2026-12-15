@@ -50,7 +50,7 @@ from rmm.librmm.memory_resource cimport (
     cuda_async_view_memory_resource,
     cuda_memory_resource,
     deallocate_callback_t,
-    device_async_resource_ref,
+    device_resource_ref,
     failure_callback_resource_adaptor_oom,
     failure_callback_t,
     fixed_size_memory_resource,
@@ -73,7 +73,7 @@ from rmm.librmm.memory_resource cimport (
 
 cdef class DeviceMemoryResource:
 
-    cdef device_async_resource_ref get_mr(self) noexcept nogil:
+    cdef device_resource_ref get_mr(self) noexcept nogil:
         return deref(self.c_ref)
 
     def allocate(self, size_t nbytes, Stream stream=DEFAULT_STREAM):
@@ -153,7 +153,7 @@ cdef class UpstreamResourceAdaptor(DeviceMemoryResource):
     def __dealloc__(self):
         # Need to override the parent method to ensure that self.upstream_mr
         # is still alive when the C++ resource's destructor is invoked since
-        # it holds a device_async_resource_ref to the upstream.
+        # it holds a device_resource_ref to the upstream.
         with nogil:
             self.c_ref.reset()
 
@@ -559,14 +559,14 @@ cdef class BinningMemoryResource(UpstreamResourceAdaptor):
             self._bin_mrs.append(bin_resource)
             deref(self.c_obj).add_bin(
                 allocation_size,
-                optional[device_async_resource_ref](
+                optional[device_resource_ref](
                     bin_resource.get_mr()
                 )
             )
         else:
             deref(self.c_obj).add_bin(
                 allocation_size,
-                optional[device_async_resource_ref]()
+                optional[device_resource_ref]()
             )
 
     @property
