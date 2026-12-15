@@ -22,23 +22,11 @@ cdef extern from * nogil:
     #include <cuda/memory_resource>
     #include <cuda/stream>
 
-    // Default-constructible wrapper around rmm::device_async_resource_ref.
-    //
-    // Cython requires every C++ type used as a local variable or return
-    // value to be default-constructible (it emits `T __pyx_r;` for the
-    // return slot).  rmm::device_async_resource_ref inherits a deleted
-    // default constructor from cuda::mr::basic_any_ref, so it cannot be
-    // used directly.
-    //
-    // This wrapper stores the ref inside std::optional (which IS
-    // default-constructible) and provides an implicit conversion
-    // operator back to rmm::device_async_resource_ref so that C++
-    // call sites that expect the real type work transparently.
-    //
-    // The Cython declaration below maps the Cython name
-    // "device_async_resource_ref" to this struct, so all existing
-    // Cython code continues to use the familiar name while the
-    // generated C++ uses the default-constructible wrapper.
+    // Cython generates C++ code that default-constructs local variables
+    // and return values, but cuda::mr::device_resource_ref is not
+    // default-constructible. Wrap it in std::optional to allow default
+    // construction and provide an implicit conversion to the underlying
+    // resource reference for use with C++ APIs.
     struct cython_device_async_resource_ref {
         std::optional<cuda::mr::device_resource_ref> ref;
 
@@ -67,9 +55,9 @@ cdef extern from * nogil:
         }
     };
     """
-    cdef cppclass device_async_resource_ref \
+    cdef cppclass device_resource_ref \
             "cython_device_async_resource_ref":
-        device_async_resource_ref() noexcept
+        device_resource_ref() noexcept
         void* allocate(
             stream_ref stream, size_t bytes, size_t alignment
         ) except +
@@ -79,6 +67,10 @@ cdef extern from * nogil:
             size_t bytes,
             size_t alignment
         ) noexcept
+
+
+# Preserve the previous Cython name for backwards compatibility.
+ctypedef device_resource_ref device_async_resource_ref
 
 
 cdef extern from "rmm/aligned.hpp" namespace "rmm" nogil:
