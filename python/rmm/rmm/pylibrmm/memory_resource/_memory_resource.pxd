@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from libcpp.memory cimport unique_ptr
@@ -11,7 +11,7 @@ from rmm.librmm.memory_resource cimport (
     cuda_async_memory_resource,
     cuda_async_view_memory_resource,
     cuda_memory_resource,
-    device_async_resource_ref,
+    device_resource_ref,
     failure_callback_resource_adaptor_oom,
     fixed_size_memory_resource,
     limiting_resource_adaptor,
@@ -28,9 +28,9 @@ from rmm.librmm.memory_resource cimport (
 
 
 cdef class DeviceMemoryResource:
-    cdef optional[device_async_resource_ref] c_ref
+    cdef optional[device_resource_ref] c_ref
 
-    cdef device_async_resource_ref get_mr(self) noexcept nogil
+    cdef device_resource_ref get_mr(self) noexcept nogil
 
 cdef class UpstreamResourceAdaptor(DeviceMemoryResource):
     cdef readonly DeviceMemoryResource upstream_mr
