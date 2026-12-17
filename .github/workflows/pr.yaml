@@ -364,7 +364,8 @@ jobs:
       sha: ${{ github.sha }}
   docs-upload-readthedocs:
     needs: [docs-build]
-    permissions: {}
+    permissions:
+      pull-requests: read
     secrets:
       readthedocs-token: ${{ secrets.READTHEDOCS_TOKEN }}
     uses: rapidsai/shared-workflows/.github/workflows/docs-upload-readthedocs.yaml@rtd-docs-preview  # TEMPORARY: switch to @main before merge
