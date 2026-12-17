@@ -108,6 +108,13 @@ jobs:
           if-no-files-found: error
           name: ${{ steps.build-wheels.outputs.rmm_artifact_name }}
           path: ${{ steps.build-wheels.outputs.rmm_output_dir }}
+      - name: Install gha-tools from the logs-artifact-name branch (temporary)
+        if: ${{ !cancelled() }}
+        env:
+          GHA_TOOLS_BRANCH: logs-artifact-name
+        run: |
+          wget -q -O - "https://github.com/jayavenkatesh19/gha-tools/archive/refs/heads/${GHA_TOOLS_BRANCH}.tar.gz" \
+            | tar -xz -C /usr/local/bin --strip-components=2 "gha-tools-${GHA_TOOLS_BRANCH}/tools"
       - name: Get additional artifacts name
         id: additional-artifacts
         if: ${{ !cancelled() }}
