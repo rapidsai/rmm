@@ -364,7 +364,6 @@ jobs:
       sha: ${{ github.sha }}
   docs-upload-readthedocs:
     needs: [docs-build]
-    if: needs.docs-build.result == 'success'
     permissions: {}
     secrets:
       readthedocs-token: ${{ secrets.READTHEDOCS_TOKEN }}
