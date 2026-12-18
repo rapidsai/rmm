@@ -211,7 +211,7 @@ jobs:
     uses: rapidsai/shared-workflows/.github/workflows/checks.yaml@main
     with:
       enable_check_generated_files: false
-      ignored_pr_jobs: "conda-python-tests-integration-optional wheel-tests-integration-optional docs-preview"
+      ignored_pr_jobs: "conda-python-tests-integration-optional wheel-tests-integration-optional docs-preview docs-upload-readthedocs"
       # Main builds seed this cache. PR merge refs can restore it but should not create
       # duplicate archives that are inaccessible to other PRs.
       pre-commit-cache-read-only: true
@@ -350,6 +350,8 @@ jobs:
       arch: "${{ matrix.arch }}"
       container_image: "rapidsai/ci-conda:27.02-cuda${{ matrix.CUDA_VER }}-${{ matrix.LINUX_VER }}-py${{ matrix.PY_VER }}"
       script: "ci/build_docs.sh"
+      file_to_upload: docs-preview
+      artifact-name: rmm-docs-html
   docs-preview:
     needs: [docs-build]
     if: needs.docs-build.result == 'success'
@@ -360,6 +362,16 @@ jobs:
       docs-project: rmm
       docs-preview-urls: ${{ needs.docs-build.outputs.docs-preview-urls }}
       sha: ${{ github.sha }}
+  docs-upload-readthedocs:
+    needs: [docs-build]
+    permissions:
+      pull-requests: read
+    secrets:
+      readthedocs-token: ${{ secrets.READTHEDOCS_TOKEN }}
+    uses: rapidsai/shared-workflows/.github/workflows/docs-upload-readthedocs.yaml@main
+    with:
+      artifact-name: rmm-docs-html
+      docs-project: rmm
   publish-api-docs:
     if: github.ref_type == 'branch'
     needs: [docs-build]
