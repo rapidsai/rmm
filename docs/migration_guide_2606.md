@@ -580,16 +580,6 @@ an owning `cuda::mr::any_resource<cuda::mr::device_accessible>`, declare the
 parameter as `any_resource[device_accessible]` instead and pass `mr.get_mr()`
 from `.pyx` code.
 
-Starting in RMM 27.02, `device_resource_ref` is the canonical Cython name
-for a stream-ordered device memory resource reference:
-
-```cython
-from rmm.librmm.memory_resource cimport device_resource_ref
-```
-
-`device_async_resource_ref` remains a `ctypedef` alias for `device_resource_ref`,
-so existing `cimport` statements still work.
-
 (rmm-2606-cython-resource-ref-helpers)=
 ### Custom Cython Resource Wrappers
 

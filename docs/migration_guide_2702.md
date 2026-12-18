@@ -20,3 +20,15 @@ references. The others map to `cuda::mr::synchronous_resource_ref`.
 
 Instead of calling `rmm::to_device_async_resource_ref_checked(res)`, check
 `res` for `nullptr` before constructing `cuda::mr::device_resource_ref{*res}`.
+
+## Cython Memory Resource References
+
+RMM 27.02 exposes `device_resource_ref` as the canonical Cython name for a
+stream-ordered device memory resource reference:
+
+```cython
+from rmm.librmm.memory_resource cimport device_resource_ref
+```
+
+`device_async_resource_ref` remains a `ctypedef` alias for `device_resource_ref`,
+so existing `cimport` statements continue to work and refer to the same Cython type.
