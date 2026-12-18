@@ -108,6 +108,29 @@ jobs:
           if-no-files-found: error
           name: ${{ steps.build-wheels.outputs.rmm_artifact_name }}
           path: ${{ steps.build-wheels.outputs.rmm_output_dir }}
+      - name: Install gha-tools from the logs-artifact-name branch (temporary)
+        if: ${{ !cancelled() }}
+        env:
+          GHA_TOOLS_BRANCH: logs-artifact-name
+        run: |
+          wget -q -O - "https://github.com/jayavenkatesh19/gha-tools/archive/refs/heads/${GHA_TOOLS_BRANCH}.tar.gz" \
+            | tar -xz -C /usr/local/bin --strip-components=2 "gha-tools-${GHA_TOOLS_BRANCH}/tools"
+      - name: Get additional artifacts name
+        id: additional-artifacts
+        if: ${{ !cancelled() }}
+        env:
+          RAPIDS_JOB_ID: ${{ job.check_run_id }}
+          RAPIDS_REPOSITORY: ${{ github.repository }}
+        run: |
+          name="$(rapids-artifact-name logs wheels-build-stage --cuda --job-id)"
+          echo "name=${name}" >> "${GITHUB_OUTPUT}"
+      - name: Upload additional artifacts to GitHub
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.additional-artifacts.outputs.name }}
+          path: ${{ env.RAPIDS_ARTIFACTS_DIR }}
+          if-no-files-found: ignore
       - name: Upload additional artifacts
         if: ${{ !cancelled() }}
         run: rapids-upload-artifacts-dir "cuda${RAPIDS_CUDA_VERSION%%.*}_$(arch)_py${RAPIDS_PY_VERSION//.}"
