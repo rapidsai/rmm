@@ -368,7 +368,7 @@ jobs:
       pull-requests: read
     secrets:
       readthedocs-token: ${{ secrets.READTHEDOCS_TOKEN }}
-    uses: rapidsai/shared-workflows/.github/workflows/docs-upload-readthedocs.yaml@rtd-docs-preview  # TEMPORARY: switch to @main before merge
+    uses: rapidsai/shared-workflows/.github/workflows/docs-upload-readthedocs.yaml@main
     with:
       artifact-name: rmm-docs-html
       docs-project: rmm
