@@ -82,14 +82,12 @@ cdef extern from "<cuda/memory_resource>" namespace "cuda::mr" nogil:
         pass
     cdef cppclass any_resource[Properties]:
         any_resource() except +
-        any_resource(device_async_resource_ref) except +
+        any_resource(device_resource_ref) except +
     ctypedef any_resource[device_accessible] any_device_resource
 
-# Inline C++ helper to construct optional[device_async_resource_ref] from any
-# concrete resource type. Returns optional so that Cython assignment
-# (self.c_ref = make_device_async_resource_ref(...)) uses optional's
-# default-constructible temporary instead of device_async_resource_ref's
-# non-default-constructible one.
+# Inline C++ helper to construct optional[device_resource_ref] from any
+# concrete resource type. The return type matches DeviceMemoryResource.c_ref
+# so Cython can assign the result directly.
 cdef extern from *:
     """
     #include <optional>
@@ -101,41 +99,41 @@ cdef extern from *:
             cuda::mr::device_resource_ref(r));
     }
     """
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         cuda_memory_resource&) except +
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         managed_memory_resource&) except +
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         system_memory_resource&) except +
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         pinned_host_memory_resource&) except +
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         sam_headroom_memory_resource&) except +
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         cuda_async_memory_resource&) except +
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         cuda_async_view_memory_resource&) except +
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         cuda_async_managed_memory_resource&) except +
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         pool_memory_resource&) except +
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         arena_memory_resource&) except +
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         fixed_size_memory_resource&) except +
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         binning_memory_resource&) except +
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         callback_memory_resource&) except +
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         limiting_resource_adaptor&) except +
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         logging_resource_adaptor&) except +
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         statistics_resource_adaptor&) except +
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         tracking_resource_adaptor&) except +
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         prefetch_resource_adaptor&) except +
 
 
@@ -295,7 +293,7 @@ cdef extern from "rmm/mr/binning_memory_resource.hpp" \
 
         void add_bin(
             size_t allocation_size,
-            optional[device_async_resource_ref] bin_resource
+            optional[device_resource_ref] bin_resource
         ) except +
 
 cdef extern from "rmm/mr/limiting_resource_adaptor.hpp" \
@@ -370,7 +368,7 @@ cdef extern from *:
     """
     // already defined above via template
     """
-    optional[device_async_resource_ref] make_device_async_resource_ref(
+    optional[device_resource_ref] make_device_async_resource_ref(
         failure_callback_resource_adaptor_oom&) except +
 
 cdef extern from "rmm/mr/prefetch_resource_adaptor.hpp" \
