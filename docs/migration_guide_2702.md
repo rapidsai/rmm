@@ -23,12 +23,16 @@ Instead of calling `rmm::to_device_async_resource_ref_checked(res)`, check
 
 ## Cython Memory Resource References
 
-RMM 27.02 exposes `device_resource_ref` as the canonical Cython name for a
-stream-ordered device memory resource reference:
+RMM 27.02 deprecates `device_async_resource_ref` in favor of
+`device_resource_ref`. Removal is planned for 27.04.
+
+Update Cython `cimport` statements and type annotations to use
+`device_resource_ref`:
 
 ```cython
 from rmm.librmm.memory_resource cimport device_resource_ref
 ```
 
-`device_async_resource_ref` remains a `ctypedef` alias for `device_resource_ref`,
-so existing `cimport` statements continue to work and refer to the same Cython type.
+`device_async_resource_ref` remains a deprecated `ctypedef` alias for
+`device_resource_ref` in 27.02, so existing code continues to compile and
+refers to the same Cython type while emitting a C++ deprecation warning.
