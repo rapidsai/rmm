@@ -54,6 +54,10 @@ cdef extern from * nogil:
             ref.value().deallocate(stream, ptr, bytes, alignment);
         }
     };
+
+    using cython_deprecated_device_async_resource_ref
+        [[deprecated("Use device_resource_ref instead.")]] =
+        cython_device_async_resource_ref;
     """
     cdef cppclass device_resource_ref \
             "cython_device_async_resource_ref":
@@ -67,10 +71,8 @@ cdef extern from * nogil:
             size_t bytes,
             size_t alignment
         ) noexcept
-
-
-# Preserve the previous Cython name for backwards compatibility.
-ctypedef device_resource_ref device_async_resource_ref
+    ctypedef device_resource_ref device_async_resource_ref \
+        "cython_deprecated_device_async_resource_ref"
 
 
 cdef extern from "rmm/aligned.hpp" namespace "rmm" nogil:
