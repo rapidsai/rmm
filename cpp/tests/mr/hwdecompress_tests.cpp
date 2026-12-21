@@ -22,14 +22,14 @@ class HWDecompressTest : public ::testing::Test {
   {
 #if CUDA_VERSION >= RMM_MIN_HWDECOMPRESS_CUDA_VERSION
     if (rmm::detail::hwdecompress::is_supported()) {
-      bool is_capable{};
+      unsigned int is_capable{};
       auto err =
         cuPointerGetAttribute(static_cast<void*>(&is_capable),
                               CU_POINTER_ATTRIBUTE_IS_HW_DECOMPRESS_CAPABLE,
                               // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
                               reinterpret_cast<CUdeviceptr>(ptr));
       EXPECT_EQ(err, CUDA_SUCCESS);
-      EXPECT_TRUE(is_capable);
+      EXPECT_NE(is_capable, 0u);
     } else {
       GTEST_SKIP() << "Skipping since hardware decompression is not supported "
                    << "by the current CUDA driver.";
