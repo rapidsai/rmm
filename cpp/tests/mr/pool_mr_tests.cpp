@@ -503,6 +503,209 @@ TEST(PoolTest, CrossStreamStealAfterMergeWaitsForDonorStream)
   ref.deallocate(stream_b, separator, block_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
 }
 
+TEST(PoolTest, ExplicitStreamHandleABAReuse)
+{
+  {
+    pool_mr mr{rmm::mr::get_current_device_resource_ref(), 4_MiB, 8_MiB};
+    cuda::mr::device_resource_ref ref{mr};
+    constexpr std::size_t alloc_size{4096};
+    std::vector<unsigned char> host(alloc_size);
+
+    for (int i = 0; i < 64; ++i) {
+      cudaStream_t stream{};
+      RMM_CUDA_TRY(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+      auto* ptr =
+        ref.allocate(cuda::stream_ref{stream}, alloc_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+      auto const pattern = static_cast<unsigned char>((i % 250) + 1);
+      RMM_CUDA_TRY(cudaMemsetAsync(ptr, pattern, alloc_size, stream));
+      if (i % 16 == 0) {
+        RMM_CUDA_TRY(cudaMemcpyAsync(host.data(), ptr, alloc_size, cudaMemcpyDeviceToHost, stream));
+        RMM_CUDA_TRY(cudaStreamSynchronize(stream));
+        EXPECT_TRUE(std::all_of(
+          host.cbegin(), host.cend(), [pattern](unsigned char byte) { return byte == pattern; }));
+      }
+      ref.deallocate(cuda::stream_ref{stream}, ptr, alloc_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+      RMM_CUDA_TRY(cudaStreamDestroy(stream));
+    }
+    RMM_CUDA_TRY(cudaDeviceSynchronize());
+  }
+
+  // Verify safe cross-stream stealing even if cudaStreamCreateWithFlags reuses the handle
+  // of a just-destroyed stream whose GPU work is still in flight.
+  {
+    constexpr std::size_t block_size{1_MiB};
+    constexpr int pattern_a{0xAA};
+    constexpr int pattern_b{0xBB};
+    pool_mr mr{rmm::mr::get_current_device_resource_ref(), block_size, block_size};
+    cuda::mr::device_resource_ref ref{mr};
+
+    std::atomic<bool> release{false};
+    struct release_on_exit {
+      std::atomic<bool>& flag;
+      ~release_on_exit() { flag.store(true, std::memory_order_release); }
+    };
+    release_on_exit unblock{release};
+
+    cudaStream_t stream_a{};
+    RMM_CUDA_TRY(cudaStreamCreateWithFlags(&stream_a, cudaStreamNonBlocking));
+    void* ptr_a =
+      ref.allocate(cuda::stream_ref{stream_a}, block_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    RMM_CUDA_TRY(cudaLaunchHostFunc(stream_a, spin_until_released, &release));
+    RMM_CUDA_TRY(cudaMemsetAsync(ptr_a, pattern_a, block_size, stream_a));
+    ref.deallocate(cuda::stream_ref{stream_a}, ptr_a, block_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    RMM_CUDA_TRY(cudaStreamDestroy(stream_a));
+
+    cudaStream_t stream_b{};
+    RMM_CUDA_TRY(cudaStreamCreateWithFlags(&stream_b, cudaStreamNonBlocking));
+    void* ptr_b =
+      ref.allocate(cuda::stream_ref{stream_b}, block_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    EXPECT_EQ(ptr_b, ptr_a);
+    RMM_CUDA_TRY(cudaMemsetAsync(ptr_b, pattern_b, block_size, stream_b));
+
+    cudaEvent_t probe{};
+    RMM_CUDA_TRY(cudaEventCreateWithFlags(&probe, cudaEventDisableTiming));
+    RMM_CUDA_TRY(cudaEventRecord(probe, stream_b));
+    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    EXPECT_EQ(cudaEventQuery(probe), cudaErrorNotReady);
+
+    release.store(true, std::memory_order_release);
+    RMM_CUDA_TRY(cudaStreamSynchronize(stream_b));
+    RMM_CUDA_TRY(cudaEventDestroy(probe));
+
+    std::vector<unsigned char> host(block_size);
+    RMM_CUDA_TRY(cudaMemcpy(host.data(), ptr_b, block_size, cudaMemcpyDefault));
+    EXPECT_TRUE(std::all_of(
+      host.cbegin(), host.cend(), [pattern_b](unsigned char byte) { return byte == pattern_b; }));
+
+    ref.deallocate(cuda::stream_ref{stream_b}, ptr_b, block_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    RMM_CUDA_TRY(cudaStreamSynchronize(stream_b));
+    RMM_CUDA_TRY(cudaStreamDestroy(stream_b));
+  }
+}
+
+TEST(PoolTest, MultiStreamOverflowStealingAndMerging)
+{
+  constexpr std::size_t num_streams{24};
+  constexpr std::size_t chunk_size{256_KiB};
+  constexpr std::size_t pool_size{8_MiB};
+  constexpr unsigned char merged_pattern{0x5A};
+
+  pool_mr mr{rmm::mr::get_current_device_resource_ref(), pool_size, pool_size};
+  cuda::mr::device_resource_ref ref{mr};
+
+  std::vector<rmm::cuda_stream> streams(num_streams);
+  std::vector<void*> ptrs(num_streams, nullptr);
+
+  for (std::size_t i = 0; i < num_streams; ++i) {
+    ptrs[i] = ref.allocate(streams[i], chunk_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    ASSERT_NE(ptrs[i], nullptr);
+    RMM_CUDA_TRY(cudaMemsetAsync(ptrs[i], static_cast<int>(i + 1), chunk_size, streams[i].value()));
+  }
+  for (std::size_t i = 0; i < num_streams; ++i) {
+    ref.deallocate(streams[i], ptrs[i], chunk_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+  }
+
+  // Requesting the full pool forces merging across all >16 overflow streams and legacy_entry_.
+  rmm::cuda_stream consumer;
+  void* full_ptr = ref.allocate(consumer, pool_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+  ASSERT_NE(full_ptr, nullptr);
+  RMM_CUDA_TRY(cudaMemsetAsync(full_ptr, merged_pattern, pool_size, consumer.value()));
+  consumer.synchronize();
+
+  std::vector<unsigned char> host(pool_size);
+  RMM_CUDA_TRY(cudaMemcpy(host.data(), full_ptr, pool_size, cudaMemcpyDefault));
+  EXPECT_TRUE(std::all_of(
+    host.cbegin(), host.cend(), [](unsigned char byte) { return byte == merged_pattern; }));
+
+  ref.deallocate(consumer, full_ptr, pool_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+
+  // Stealing the full block onto another stream confirms donor free lists were cleared on merge.
+  rmm::cuda_stream stealer;
+  void* stolen_ptr = ref.allocate(stealer, pool_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+  EXPECT_EQ(stolen_ptr, full_ptr);
+  ref.deallocate(stealer, stolen_ptr, pool_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+  stealer.synchronize();
+}
+
+TEST(PoolTest, PerThreadDefaultStreamCrossThreadAndPoolABASafety)
+{
+  // Pool ABA: destroy and reconstruct pools repeatedly while reusing PTDS on the same thread.
+  constexpr std::size_t alloc_size{4096};
+  for (int round = 0; round < 8; ++round) {
+    auto mr = std::make_unique<pool_mr>(rmm::mr::get_current_device_resource_ref(), 1_MiB, 2_MiB);
+    cuda::mr::device_resource_ref ref{*mr};
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-cstyle-cast)
+    auto const ptds = cuda::stream_ref{cudaStreamPerThread};
+    void* ptr       = ref.allocate(ptds, alloc_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    ASSERT_NE(ptr, nullptr);
+    RMM_CUDA_TRY(cudaMemsetAsync(ptr, 0x30 + round, alloc_size, ptds.get()));
+    ref.deallocate(ptds, ptr, alloc_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    RMM_CUDA_TRY(cudaStreamSynchronize(ptds.get()));
+  }
+
+  // Cross-thread PTDS steal ordering: thread 2's PTDS must wait on thread 1's stalled PTDS.
+  constexpr std::size_t block_size{2_MiB};
+  constexpr int pattern_a{0xAA};
+  constexpr int pattern_b{0xBB};
+  pool_mr steal_mr{rmm::mr::get_current_device_resource_ref(), block_size, block_size};
+
+  std::atomic<bool> donor_freed{false};
+  std::atomic<bool> release{false};
+  std::atomic<void*> freed_ptr{nullptr};
+  struct release_on_exit {
+    std::atomic<bool>& flag;
+    ~release_on_exit() { flag.store(true, std::memory_order_release); }
+  };
+  release_on_exit unblock{release};
+
+  std::thread donor([&]() {
+    cuda::mr::device_resource_ref ref{steal_mr};
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-cstyle-cast)
+    auto const ptds = cuda::stream_ref{cudaStreamPerThread};
+    void* ptr       = ref.allocate(ptds, block_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    RMM_CUDA_TRY(cudaLaunchHostFunc(ptds.get(), spin_until_released, &release));
+    RMM_CUDA_TRY(cudaMemsetAsync(ptr, pattern_a, block_size, ptds.get()));
+    ref.deallocate(ptds, ptr, block_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    freed_ptr.store(ptr, std::memory_order_release);
+    donor_freed.store(true, std::memory_order_release);
+    while (!release.load(std::memory_order_acquire)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    RMM_CUDA_TRY(cudaStreamSynchronize(ptds.get()));
+  });
+
+  std::thread stealer([&]() {
+    while (!donor_freed.load(std::memory_order_acquire)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    cuda::mr::device_resource_ref ref{steal_mr};
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-cstyle-cast)
+    auto const ptds = cuda::stream_ref{cudaStreamPerThread};
+    void* ptr       = ref.allocate(ptds, block_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    EXPECT_EQ(ptr, freed_ptr.load(std::memory_order_acquire));
+    RMM_CUDA_TRY(cudaMemsetAsync(ptr, pattern_b, block_size, ptds.get()));
+
+    cudaEvent_t probe{};
+    RMM_CUDA_TRY(cudaEventCreateWithFlags(&probe, cudaEventDisableTiming));
+    RMM_CUDA_TRY(cudaEventRecord(probe, ptds.get()));
+    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    EXPECT_EQ(cudaEventQuery(probe), cudaErrorNotReady);
+
+    release.store(true, std::memory_order_release);
+    RMM_CUDA_TRY(cudaStreamSynchronize(ptds.get()));
+    RMM_CUDA_TRY(cudaEventDestroy(probe));
+
+    std::vector<unsigned char> host(block_size);
+    RMM_CUDA_TRY(cudaMemcpy(host.data(), ptr, block_size, cudaMemcpyDefault));
+    EXPECT_TRUE(std::all_of(
+      host.cbegin(), host.cend(), [pattern_b](unsigned char byte) { return byte == pattern_b; }));
+    ref.deallocate(ptds, ptr, block_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+  });
+
+  donor.join();
+  stealer.join();
+}
+
 class PoolMemoryResourceTest : public ::testing::Test {
  protected:
   rmm::mr::pool_memory_resource pool{rmm::mr::get_current_device_resource_ref(), 1024 * 1024};
