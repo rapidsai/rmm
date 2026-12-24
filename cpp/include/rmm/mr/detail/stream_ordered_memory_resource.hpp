@@ -16,6 +16,7 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <map>
 #include <mutex>
@@ -364,6 +365,13 @@ class stream_ordered_memory_resource : public crtp<PoolResource> {
     }();
   }
 
+  template <typename List>
+  static constexpr bool supports_in_place_split = requires(
+    List& list, std::size_t sz, typename List::iterator it, typename List::block_type const& rem) {
+    { list.find_best_fit(sz) } -> std::same_as<typename List::iterator>;
+    list.replace_or_erase(it, rem);
+  };
+
   /**
    * @brief Splits a block into an allocated block of `size` bytes and a remainder block, and
    * inserts the remainder into a free list.
@@ -380,6 +388,21 @@ class stream_ordered_memory_resource : public crtp<PoolResource> {
     return allocated;
   }
 
+  block_type take_block_from_free_list(free_list& blocks, std::size_t size)
+  {
+    if constexpr (supports_in_place_split<free_list>) {
+      auto const best = blocks.find_best_fit(size);
+      if (best == blocks.end()) { return block_type{}; }
+      auto const [allocated, remainder] = this->underlying().allocate_from_block(*best, size);
+      blocks.replace_or_erase(best, remainder);
+      return allocated;
+    } else {
+      block_type const block = blocks.get_block(size);
+      if (block.is_valid()) { return allocate_and_insert_remainder(block, size, blocks); }
+      return block_type{};
+    }
+  }
+
   /**
    * @brief Get an available memory block of at least `size` bytes
    *
@@ -392,8 +415,8 @@ class stream_ordered_memory_resource : public crtp<PoolResource> {
     // Try to find a satisfactory block in free list for the same stream (no sync required)
     auto iter = stream_free_blocks_.find(stream_event);
     if (iter != stream_free_blocks_.end()) {
-      block_type const block = iter->second.get_block(size);
-      if (block.is_valid()) { return allocate_and_insert_remainder(block, size, iter->second); }
+      block_type const block = take_block_from_free_list(iter->second, size);
+      if (block.is_valid()) { return block; }
     }
 
     free_list& blocks =
@@ -450,8 +473,19 @@ class stream_ordered_memory_resource : public crtp<PoolResource> {
 
         stream_free_blocks_.erase(iter);
 
-        block_type const block = blocks.get_block(size);  // get the best fit block in merged lists
-        if (block.is_valid()) { return allocate_and_insert_remainder(block, size, blocks); }
+        // get the best fit block in merged lists
+        block_type const block = take_block_from_free_list(blocks, size);
+        if (block.is_valid()) { return block; }
+      } else if constexpr (supports_in_place_split<free_list>) {
+        auto const best = other_blocks.find_best_fit(size);
+        if (best != other_blocks.end()) {
+          // Since we found a block associated with a different stream, we have to insert a wait
+          // on the stream's associated event into the allocating stream.
+          RMM_CUDA_TRY(cudaStreamWaitEvent(stream_event.stream, other_event, 0));
+          auto const [allocated, remainder] = this->underlying().allocate_from_block(*best, size);
+          other_blocks.replace_or_erase(best, remainder);
+          return allocated;
+        }
       } else {
         block_type const block = other_blocks.get_block(size);
         if (block.is_valid()) {

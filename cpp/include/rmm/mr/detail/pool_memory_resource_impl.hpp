@@ -14,7 +14,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#ifdef RMM_POOL_TRACK_ALLOCATIONS
 #include <set>
+#endif
+#include <vector>
 
 RMM_NAMESPACE_BEGIN
 namespace mr {
@@ -85,7 +88,8 @@ class pool_memory_resource_impl final
   cuda::mr::any_device_resource upstream_mr_;
   std::size_t current_pool_size_{};
   std::optional<std::size_t> maximum_pool_size_{};
-  std::set<block_type, compare_blocks<block_type>> upstream_blocks_;  ///< Upstream allocations.
+  char* single_upstream_ptr_{nullptr};       ///< Cached pointer when upstream_blocks_.size() == 1.
+  std::vector<block_type> upstream_blocks_;  ///< Pointer-sorted upstream allocations.
 #ifdef RMM_POOL_TRACK_ALLOCATIONS
   std::set<block_type, compare_blocks<block_type>> allocated_blocks_;  ///< Live suballocations.
 #endif
