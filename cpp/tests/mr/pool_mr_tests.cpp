@@ -12,6 +12,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/detail/coalescing_free_list.hpp>
 #include <rmm/mr/limiting_resource_adaptor.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
@@ -540,6 +541,213 @@ TEST_F(PoolMemoryResourceTest, Equality)
 }
 
 TEST_F(PoolMemoryResourceTest, PoolSize) { EXPECT_GE(pool.pool_size(), 1024 * 1024); }
+
+TEST(PoolTest, CoalescingFreeListInPlaceSplitAndHeadBoundaries)
+{
+  using rmm::mr::detail::block;
+  using rmm::mr::detail::coalescing_free_list;
+
+  std::vector<char> arena(8192);
+  char* const base1 = arena.data();
+  char* const base2 = base1 + 4096;  // Adjacent to base1, distinct upstream head.
+
+  coalescing_free_list fl;
+  fl.insert(block{base1, 4096, true});
+  fl.insert(block{base2, 4096, true});
+  EXPECT_EQ(fl.size(), 2);
+
+  // In-place split of base1 (lowest-address tie-break).
+  auto iter = fl.find_best_fit(1024);
+  ASSERT_NE(iter, fl.end());
+  EXPECT_EQ(iter->pointer(), base1);
+  EXPECT_TRUE(iter->is_head());
+  fl.replace_or_erase(iter, block{base1 + 1024, 3072, false});
+  EXPECT_EQ(fl.size(), 2);
+  EXPECT_EQ(fl.cbegin()->pointer(), base1 + 1024);
+  EXPECT_EQ(fl.cbegin()->size(), 3072);
+  EXPECT_FALSE(fl.cbegin()->is_head());
+
+  // Split two more 1024B slices from base1, leaving [base1+3072, 1024B] and [base2, 4096B].
+  for (std::size_t offset : {std::size_t{1024}, std::size_t{2048}}) {
+    iter = fl.find_best_fit(1024);
+    ASSERT_NE(iter, fl.end());
+    EXPECT_EQ(iter->pointer(), base1 + offset);
+    fl.replace_or_erase(iter, block{base1 + offset + 1024, 4096 - offset - 1024, false});
+  }
+  EXPECT_EQ(fl.size(), 2);
+  EXPECT_EQ(fl.cbegin()->pointer(), base1 + 3072);
+  EXPECT_EQ(fl.cbegin()->size(), 1024);
+
+  // Non-adjacent front insert + merge_next + merge_prev&next while preserving base2 head boundary.
+  fl.insert(block{base1, 1024, true});
+  EXPECT_EQ(fl.size(), 3);
+
+  fl.insert(block{base1 + 2048, 1024, false});  // merge_next with base1+3072; must not merge base2
+  EXPECT_EQ(fl.size(), 3);
+  EXPECT_EQ(std::next(fl.cbegin())->pointer(), base1 + 2048);
+  EXPECT_EQ(std::next(fl.cbegin())->size(), 2048);
+
+  fl.insert(block{base1 + 1024, 1024, false});  // merge prev + next back into [base1, 4096B, head]
+  ASSERT_EQ(fl.size(), 2);
+  EXPECT_EQ(fl.cbegin()->pointer(), base1);
+  EXPECT_EQ(fl.cbegin()->size(), 4096);
+  EXPECT_TRUE(fl.cbegin()->is_head());
+  EXPECT_EQ(std::next(fl.cbegin())->pointer(), base2);
+  EXPECT_EQ(std::next(fl.cbegin())->size(), 4096);
+  EXPECT_TRUE(std::next(fl.cbegin())->is_head());
+
+  // Exact-fit match and full-block erase.
+  iter = fl.find_best_fit(4096);
+  ASSERT_NE(iter, fl.end());
+  EXPECT_EQ(iter->pointer(), base1);
+  fl.replace_or_erase(iter, block{});
+  ASSERT_EQ(fl.size(), 1);
+  EXPECT_EQ(fl.cbegin()->pointer(), base2);
+}
+
+TEST(PoolTest, MultiUpstreamCappedPoolReclaim)
+{
+  pool_mr mr{rmm::mr::get_current_device_resource_ref(), 512, 2048};
+
+  // Force three distinct upstream blocks: 512B + 768B + 512B = 1792B.
+  auto* p1 = mr.allocate_sync(512);
+  auto* p2 = mr.allocate_sync(768);
+  auto* p3 = mr.allocate_sync(512);
+  EXPECT_EQ(mr.pool_size(), 1792);
+
+  // Free the two 512B blocks while keeping p2 live, so reclaim must skip p2 and erase both 512B
+  // upstream blocks using the vector-safe merge join.
+  mr.deallocate_sync(p1, 512);
+  mr.deallocate_sync(p3, 512);
+
+  auto* p4 = mr.allocate_sync(1280);
+  EXPECT_NE(p4, nullptr);
+  EXPECT_NE(p4, p2);
+  EXPECT_EQ(mr.pool_size(), 2048);
+
+  // Free both remaining upstream blocks and reclaim all the way to a single 2048B upstream block.
+  mr.deallocate_sync(p2, 768);
+  mr.deallocate_sync(p4, 1280);
+
+  auto* p5 = mr.allocate_sync(2048);
+  EXPECT_NE(p5, nullptr);
+  EXPECT_EQ(mr.pool_size(), 2048);
+  mr.deallocate_sync(p5, 2048);
+
+  // Verify single-upstream is_head tracking remains valid after shrinking and regrowing.
+  auto* p6 = mr.allocate_sync(256);
+  auto* p7 = mr.allocate_sync(256);
+  mr.deallocate_sync(p6, 256);
+  mr.deallocate_sync(p7, 256);
+  auto* p8 = mr.allocate_sync(2048);
+  EXPECT_NE(p8, nullptr);
+  mr.deallocate_sync(p8, 2048);
+}
+
+TEST(PoolTest, CrossStreamSortedMergeCoalescing)
+{
+  // Direct coalescing_free_list sorted merge across two adjacent upstream heads.
+  {
+    using rmm::mr::detail::block;
+    using rmm::mr::detail::coalescing_free_list;
+
+    std::vector<char> arena(16 * 256);
+    coalescing_free_list fl1;
+    coalescing_free_list fl2;
+    for (std::size_t i = 0; i < 16; ++i) {
+      block const blk{arena.data() + i * 256, 256, (i == 0 || i == 8)};
+      if (i % 2 == 0) {
+        fl1.insert(blk);
+      } else {
+        fl2.insert(blk);
+      }
+    }
+    fl1.insert(std::move(fl2));
+    EXPECT_TRUE(fl2.is_empty());
+    ASSERT_EQ(fl1.size(), 2);
+    EXPECT_EQ(fl1.cbegin()->pointer(), arena.data());
+    EXPECT_EQ(fl1.cbegin()->size(), 8 * 256);
+    EXPECT_TRUE(fl1.cbegin()->is_head());
+    EXPECT_EQ(std::next(fl1.cbegin())->pointer(), arena.data() + 8 * 256);
+    EXPECT_EQ(std::next(fl1.cbegin())->size(), 8 * 256);
+    EXPECT_TRUE(std::next(fl1.cbegin())->is_head());
+  }
+
+  // End-to-end GPU pool_mr cross-stream merge coalescing.
+  {
+    pool_mr mr{rmm::mr::get_current_device_resource_ref(), 4096, 4096};
+    rmm::cuda_stream stream_a;
+    rmm::cuda_stream stream_b;
+    rmm::cuda_stream stream_c;
+
+    std::vector<void*> ptrs;
+    for (int i = 0; i < 8; ++i) {
+      ptrs.push_back(mr.allocate(stream_a, 512, rmm::CUDA_ALLOCATION_ALIGNMENT));
+    }
+    for (std::size_t i = 0; i < ptrs.size(); ++i) {
+      auto& target = (i % 2 == 0) ? stream_a : stream_b;
+      mr.deallocate(target, ptrs[i], 512, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    }
+
+    auto* full = mr.allocate(stream_c, 4096, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    EXPECT_NE(full, nullptr);
+    mr.deallocate(stream_c, full, 4096, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    stream_a.synchronize();
+    stream_b.synchronize();
+    stream_c.synchronize();
+  }
+}
+
+TEST(PoolTest, FailedLookupCacheAndInvalidation)
+{
+  // Direct coalescing_free_list failed-lookup cache population, refinement, and invalidation.
+  {
+    using rmm::mr::detail::block;
+    using rmm::mr::detail::coalescing_free_list;
+
+    std::vector<char> arena(8192);
+    coalescing_free_list fl;
+    fl.insert(block{arena.data(), 1024, true});
+    fl.insert(block{arena.data() + 2048, 1024, false});
+
+    EXPECT_EQ(fl.find_best_fit(2048), fl.end());  // caches 2048
+    EXPECT_EQ(fl.find_best_fit(4096), fl.end());  // hits cache (>= 2048)
+    EXPECT_EQ(fl.find_best_fit(1536), fl.end());  // refines cache down to 1536
+    EXPECT_NE(fl.find_best_fit(1024), fl.end());  // fits without invalidating cache
+
+    // Coalescing insert creates a 3072B block and invalidates the cache.
+    fl.insert(block{arena.data() + 1024, 1024, false});
+    EXPECT_NE(fl.find_best_fit(1536), fl.end());
+    EXPECT_NE(fl.find_best_fit(3072), fl.end());
+
+    // Merge insert also invalidates a cached failure.
+    EXPECT_EQ(fl.find_best_fit(4096), fl.end());
+    coalescing_free_list other;
+    other.insert(block{arena.data() + 4096, 4096, true});
+    fl.insert(std::move(other));
+    EXPECT_NE(fl.find_best_fit(4096), fl.end());
+  }
+
+  // End-to-end GPU pool_mr repeated OOM probes + recovery after deallocation.
+  {
+    pool_mr mr{rmm::mr::get_current_device_resource_ref(), 4096, 4096};
+    auto* p1 = mr.allocate_sync(2048);
+    auto* p2 = mr.allocate_sync(1024);
+    auto* p3 = mr.allocate_sync(1024);
+    mr.deallocate_sync(p3, 1024);
+
+    EXPECT_THROW((void)mr.allocate_sync(2048), rmm::out_of_memory);
+    EXPECT_THROW((void)mr.allocate_sync(3072), rmm::out_of_memory);
+    EXPECT_THROW((void)mr.allocate_sync(2048), rmm::out_of_memory);
+
+    mr.deallocate_sync(p1, 2048);
+    auto* p4 = mr.allocate_sync(2048);
+    EXPECT_NE(p4, nullptr);
+
+    mr.deallocate_sync(p4, 2048);
+    mr.deallocate_sync(p2, 1024);
+  }
+}
 
 }  // namespace
 

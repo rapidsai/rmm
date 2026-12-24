@@ -134,15 +134,14 @@ void pool_memory_resource_impl::reclaim_free_blocks(std::size_t size,
 
   auto free_iter     = blocks.cbegin();
   auto upstream_iter = upstream_blocks_.cbegin();
-  using compare_t    = decltype(upstream_blocks_)::key_compare;
-  auto const compare = compare_t{};
+  auto const compare = compare_blocks<block_type>{};
 
   // This merge join requires `blocks` and `upstream_blocks_` to remain sorted by `compare_blocks`.
   // coalescing_free_list maintains that order on insertion, and upstream_blocks_ uses the same
   // comparator. Erasing matched entries below preserves the ordering of both collections.
   while (free_iter != blocks.cend() && upstream_iter != upstream_blocks_.cend()) {
     // `current_pool_size_ <= max_pool_size` is an invariant, so the subtraction cannot underflow.
-    if (max_pool_size - current_pool_size_ >= size) { return; }
+    if (max_pool_size - current_pool_size_ >= size) { break; }
 
     if (compare(*free_iter, *upstream_iter)) {
       ++free_iter;
@@ -153,20 +152,25 @@ void pool_memory_resource_impl::reclaim_free_blocks(std::size_t size,
       continue;
     }
 
-    auto const candidate = free_iter++;
-    auto const upstream  = upstream_iter++;
-    if (!candidate->is_head() || upstream->size() != candidate->size()) { continue; }
+    if (!free_iter->is_head() || upstream_iter->size() != free_iter->size()) {
+      ++free_iter;
+      ++upstream_iter;
+      continue;
+    }
 
-    auto const blk = *candidate;
+    auto const blk = *free_iter;
     // The free lists were merged onto `stream`, which waits on their recorded events. Enqueueing
     // the upstream deallocation on the same stream preserves those dependencies without blocking
     // the host.
     get_upstream_resource().deallocate(
       stream, blk.pointer(), blk.size(), rmm::CUDA_ALLOCATION_ALIGNMENT);
-    blocks.erase(candidate);
-    upstream_blocks_.erase(upstream);
+    free_iter     = blocks.erase(free_iter);
+    upstream_iter = upstream_blocks_.erase(upstream_iter);
     current_pool_size_ -= blk.size();
   }
+
+  single_upstream_ptr_ =
+    (upstream_blocks_.size() == 1) ? upstream_blocks_.front().pointer() : nullptr;
 }
 
 std::size_t pool_memory_resource_impl::size_to_grow(std::size_t size) const
@@ -188,7 +192,12 @@ pool_memory_resource_impl::block_type pool_memory_resource_impl::block_from_upst
   if (size == 0) { return {}; }
 
   void* ptr = get_upstream_resource().allocate(stream, size, rmm::CUDA_ALLOCATION_ALIGNMENT);
-  return *upstream_blocks_.emplace(static_cast<char*>(ptr), size, true).first;
+  block_type const block{static_cast<char*>(ptr), size, true};
+  auto const pos = std::lower_bound(upstream_blocks_.begin(), upstream_blocks_.end(), block);
+  upstream_blocks_.insert(pos, block);
+  single_upstream_ptr_ =
+    (upstream_blocks_.size() == 1) ? upstream_blocks_.front().pointer() : nullptr;
+  return block;
 }
 
 pool_memory_resource_impl::split_block pool_memory_resource_impl::allocate_from_block(
@@ -225,8 +234,16 @@ pool_memory_resource_impl::block_type pool_memory_resource_impl::free_block(
   // Reconstruct the block, trusting the validity of the caller's pointer and
   // size. A pointer is a block head if and only if it is the start of an
   // upstream allocation.
-  auto const iter = upstream_blocks_.find(static_cast<char*>(ptr));
-  return block_type{static_cast<char*>(ptr), size, (iter != upstream_blocks_.end())};
+  auto* const cptr = static_cast<char*>(ptr);
+  bool is_head     = false;
+  if (single_upstream_ptr_ != nullptr) {
+    is_head = (cptr == single_upstream_ptr_);
+  } else if (!upstream_blocks_.empty()) {
+    auto const iter = std::lower_bound(
+      upstream_blocks_.cbegin(), upstream_blocks_.cend(), cptr, compare_blocks<block_type>{});
+    is_head = (iter != upstream_blocks_.cend() && iter->pointer() == cptr);
+  }
+  return block_type{cptr, size, is_head};
 #endif
 }
 
@@ -241,6 +258,7 @@ void pool_memory_resource_impl::release()
       block.pointer(), block.size(), rmm::CUDA_ALLOCATION_ALIGNMENT);
   }
   upstream_blocks_.clear();
+  single_upstream_ptr_ = nullptr;
 #ifdef RMM_POOL_TRACK_ALLOCATIONS
   allocated_blocks_.clear();
 #endif
