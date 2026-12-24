@@ -4,6 +4,7 @@
  */
 
 #include <rmm/aligned.hpp>
+#include <rmm/detail/error.hpp>
 #include <rmm/mr/detail/binning_memory_resource_impl.hpp>
 
 #include <cuda/stream>
@@ -78,7 +79,10 @@ void* binning_memory_resource_impl::allocate_sync(std::size_t bytes, std::size_t
 {
   auto const stream = cuda::stream_ref{cudaStream_t{cudaStreamDefault}};
   auto* ptr         = get_resource_ref(bytes).allocate(stream, bytes, alignment);
-  stream.sync();
+  // Use cudaStreamSynchronize rather than stream.sync() (cuStreamSynchronize) so fresh threads
+  // without a current CUDA context initialize the runtime context when allocate() hits a pure-host
+  // fast path.
+  RMM_CUDA_TRY(cudaStreamSynchronize(stream.get()));
   return ptr;
 }
 
